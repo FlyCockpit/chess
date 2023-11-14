@@ -15,6 +15,7 @@ vi.mock("@cockpit-chess/db", () => ({ default: db }));
 const { deleteResetLinks, lockSetPasswordLinks, setPasswordLinkLockKey } = await import(
   "./set-password-link-lock"
 );
+const prisma = (await import("@cockpit-chess/db")).default;
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -50,5 +51,17 @@ describe("deleteResetLinks", () => {
     deleteResetLinks("u9", tx as never);
     expect(db.verification.deleteMany).not.toHaveBeenCalled();
     expect(tx.verification.deleteMany).toHaveBeenCalledWith(where);
+  });
+
+  it("with a createdAt fence, deletes only links created no later than it", () => {
+    const fence = new Date(Date.UTC(2024, 0, 1));
+    deleteResetLinks("u9", prisma, fence);
+    expect(db.verification.deleteMany).toHaveBeenCalledWith({
+      where: {
+        value: "u9",
+        identifier: { startsWith: "reset-password:" },
+        createdAt: { lte: fence },
+      },
+    });
   });
 });

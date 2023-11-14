@@ -38,12 +38,22 @@ export function lockSetPasswordLinks(
   return db.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${setPasswordLinkLockKey(userId)}))`;
 }
 
-/** Every reset link of the user, spent or not. Run under {@link lockSetPasswordLinks}. */
+/**
+ * Every reset link of the user, spent or not — or, with `createdAtLte`, every
+ * one created no later than that instant (a fence: links minted after it are
+ * the cleanup's own companions, not stale credentials). Run under
+ * {@link lockSetPasswordLinks}.
+ */
 export function deleteResetLinks(
   userId: string,
   db: Pick<Prisma.TransactionClient, "verification"> = prisma,
+  createdAtLte?: Date,
 ) {
   return db.verification.deleteMany({
-    where: { value: userId, identifier: { startsWith: RESET_PASSWORD_IDENTIFIER_PREFIX } },
+    where: {
+      value: userId,
+      identifier: { startsWith: RESET_PASSWORD_IDENTIFIER_PREFIX },
+      ...(createdAtLte ? { createdAt: { lte: createdAtLte } } : {}),
+    },
   });
 }

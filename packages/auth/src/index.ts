@@ -61,6 +61,7 @@ import {
   fenceAdminPasswordReset,
   guardPasswordAccountCreate,
   guardPasswordAccountUpdate,
+  passwordWriteLockAcquiredAt,
 } from "./password-write-lock.js";
 import { isAdminRole } from "./roles.js";
 import { resolveSignupLocale } from "./signup-locale.js";
@@ -477,10 +478,12 @@ export const auth = betterAuth({
       await revokeCredentialsBeforePasswordReset(ctx);
       return enforceTwoFactorEnableIssuer(ctx, twoFactorIssuer);
     }),
-    // A password change that signs out other devices (the web settings form
-    // always asks for that) means "my old password may have leaked": revoke
-    // the user's CLI credentials too. Better-Auth already deleted the session
-    // rows; API keys live in their own table. Runs only after the endpoint
+    // A password change (the web settings form asks to sign out other devices)
+    // means "my old password may have leaked": with that flag, revoke the
+    // user's CLI credentials and other sessions too. Better-Auth already
+    // deleted the session rows; API keys live in their own table. EVERY
+    // successful change also revokes outstanding reset-password links: the
+    // password they were minted against is gone. Runs only after the endpoint
     // succeeded — a rejected change has no `user` in its result — so the new
     // password is already committed; the revocation retries and logs loudly
     // exactly as it does for a reset (credential-revocation.ts).
@@ -518,7 +521,15 @@ export const auth = betterAuth({
         body: ctx.body,
         returned: ctx.context.returned,
       });
-      if (target) await revokeCredentialsAfterPasswordChange(target);
+      // The change runs inside its password-write lock, so the instant that
+      // lock was taken is the fence: reset links minted after it were minted
+      // with the lock held and are not stale credentials. Passed from here
+      // (not imported into credential-revocation.ts) so the password-write
+      // lock keeps importing revocation helpers without an import cycle.
+      if (target)
+        await revokeCredentialsAfterPasswordChange(target, {
+          createdAtLte: passwordWriteLockAcquiredAt(),
+        });
     }),
   },
   plugins: [

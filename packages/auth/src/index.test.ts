@@ -35,7 +35,11 @@ vi.mock("better-auth/api", async (importOriginal) => ({
 }));
 const revokeCredentialsAfterPasswordReset = vi.fn(async (_userId: string) => {});
 const revokeCredentialsAfterPasswordChange = vi.fn(
-  async (_target: { userId: string; keepSessionToken: string }) => {},
+  async (_target: {
+    userId: string;
+    revokeOtherSessions: boolean;
+    keepSessionToken?: string;
+  }) => {},
 );
 const quarantineUntrustedPasswordWrite = vi.fn(async (_userId: string, _opts?: unknown) => {});
 vi.mock("./credential-revocation.js", async (importOriginal) => ({
@@ -1151,17 +1155,33 @@ describe("Better-Auth config", () => {
     await expect(afterCreate({ id: "u-admin-2", role: "admin" })).resolves.toBeUndefined();
   });
 
-  it("revokes CLI credentials after a password change that signed out other devices", async () => {
+  it("revokes CLI credentials and reset links after a change that signed out other devices, fenced by the lock instant", async () => {
     revokeCredentialsAfterPasswordChange.mockClear();
     await options.hooks?.after?.({
       path: "/change-password",
       body: { revokeOtherSessions: true },
       context: { returned: { token: "t", user: { id: "u1" } } },
     });
-    expect(revokeCredentialsAfterPasswordChange).toHaveBeenCalledWith({
-      userId: "u1",
-      keepSessionToken: "t",
+    expect(revokeCredentialsAfterPasswordChange).toHaveBeenCalledWith(
+      { userId: "u1", revokeOtherSessions: true, keepSessionToken: "t" },
+      // The hook runs outside the lock wrapper in this unit test, so no lock
+      // instant is available; apps/server's wrapper supplies it in production.
+      { createdAtLte: undefined },
+    );
+
+    // A change that kept other sessions still cleans up its reset links —
+    // the password those links were minted against is gone either way — but
+    // with no session token to keep.
+    revokeCredentialsAfterPasswordChange.mockClear();
+    await options.hooks?.after?.({
+      path: "/change-password",
+      body: { revokeOtherSessions: false },
+      context: { returned: { token: "t", user: { id: "u1" } } },
     });
+    expect(revokeCredentialsAfterPasswordChange).toHaveBeenCalledWith(
+      { userId: "u1", revokeOtherSessions: false },
+      { createdAtLte: undefined },
+    );
 
     revokeCredentialsAfterPasswordChange.mockClear();
     await options.hooks?.after?.({

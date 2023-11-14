@@ -22,9 +22,12 @@ vi.mock("@cockpit-chess/env/shared", () => ({ env: { DATABASE_POOL_MAX: 3 } }));
 
 const { withCliCredentialLockSlot } = await import("./device-redemption-lock");
 const { releaseSlots, tryAcquireSlots } = await import("./lock-slots");
-const { passwordWriteLockHeld, passwordWriteLockKey, withPasswordWriteLock } = await import(
-  "./password-write-lock"
-);
+const {
+  passwordWriteLockAcquiredAt,
+  passwordWriteLockHeld,
+  passwordWriteLockKey,
+  withPasswordWriteLock,
+} = await import("./password-write-lock");
 
 const ok = () => new Response("ok");
 const noSession = async () => null;
@@ -160,6 +163,43 @@ describe("withPasswordWriteLock", () => {
     });
     expect(run).toHaveBeenCalledTimes(2);
     expect(db.$transaction).not.toHaveBeenCalled();
+  });
+
+  it("reports the epoch instant the lock was acquired, inside the write and after it lapsed", async () => {
+    const before = Date.now();
+    let inside: Date | undefined;
+    let lapsed: Date | undefined;
+    await withPasswordWriteLock(
+      "/admin/set-user-password",
+      post("/admin/set-user-password", { userId: "u1" }),
+      async () => {
+        inside = passwordWriteLockAcquiredAt();
+        expect(inside).toBeInstanceOf(Date);
+        expect(inside?.getTime()).toBeGreaterThanOrEqual(before);
+        expect(inside?.getTime()).toBeLessThanOrEqual(Date.now());
+        // Not the monotonic performance.now() clock the held window uses: it
+        // reads as ~0 against a page-load-relative timeline.
+        expect(inside?.getTime()).toBeGreaterThan(performance.now());
+        // Still the lock instant once the held flag has lapsed (26 s later on
+        // the monotonic clock): the store lives for the whole write, and the
+        // lock really was held at that instant.
+        const monotonic = performance.now();
+        const spy = vi.spyOn(performance, "now").mockImplementation(() => monotonic + 26_000);
+        try {
+          expect(passwordWriteLockHeld()).toBe(false);
+          lapsed = passwordWriteLockAcquiredAt();
+          expect(lapsed).toEqual(inside);
+        } finally {
+          spy.mockRestore();
+        }
+        return ok();
+      },
+      { getSession: noSession },
+    );
+    expect(inside).toBeDefined();
+    expect(lapsed).toEqual(inside);
+    // Outside any lock: nothing to fence with.
+    expect(passwordWriteLockAcquiredAt()).toBeUndefined();
   });
 
   it("re-checks a change's session inside the lock and answers 401 without running when it is gone", async () => {

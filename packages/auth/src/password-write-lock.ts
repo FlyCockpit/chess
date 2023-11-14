@@ -85,6 +85,12 @@ type HeldLock = {
   path: string;
   held: boolean;
   expiresAt: number;
+  /**
+   * The wall-clock instant the advisory lock was taken, before the handler
+   * ran: any password-reset link minted after it was minted by code that had
+   * the lock. Used as the `createdAtLte` fence when a change cleans up links.
+   */
+  acquiredAt: number;
   /** Answers true only while the lock transaction is still open (and so still holds the lock). */
   probe: () => Promise<boolean>;
   /** A password write passed the before hook and its after hook has not confirmed it yet. */
@@ -165,6 +171,7 @@ export async function withPasswordWriteLock(
         path,
         held: false,
         expiresAt: performance.now() + HELD_FOR_MS,
+        acquiredAt: 0,
         probe: async () => false,
         unconfirmedWrites: 0,
         quarantined: false,
@@ -205,6 +212,11 @@ export async function withPasswordWriteLock(
                 SELECT pg_try_advisory_xact_lock(hashtext(${key})) AS locked`;
               return again?.locked === true;
             };
+            // The fence instant: any reset link minted after this was minted
+            // while this lock was held. Epoch ms, NOT `expiresAt`'s
+            // performance.now() — the fence is compared against Postgres
+            // `createdAt` values, so it must share Postgres's wall clock.
+            lock.acquiredAt = Date.now();
             lock.held = true;
             lapse = setTimeout(() => {
               lock.held = false;
@@ -233,6 +245,20 @@ export async function withPasswordWriteLock(
 export function passwordWriteLockHeld(): boolean {
   const lock = heldFor.getStore();
   return lock?.held === true && performance.now() < lock.expiresAt;
+}
+
+/**
+ * The instant the current request's password-write lock was acquired — epoch
+ * ms as a `Date`, even after the held flag lapsed (the store lives for the
+ * whole `withPasswordWriteLock` run, and the lock really was held at that
+ * instant either way). `undefined` outside any password write. The fence for
+ * which password-reset links a password change may delete: one minted after
+ * this instant was minted while the lock was held, so it is not a stale
+ * credential the change should revoke.
+ */
+export function passwordWriteLockAcquiredAt(): Date | undefined {
+  const lock = heldFor.getStore();
+  return lock ? new Date(lock.acquiredAt) : undefined;
 }
 
 /**

@@ -272,28 +272,72 @@ export async function revokeCredentialsAfterPasswordReset(
 }
 
 /**
- * Runs after a signed-in password change that signed out the user's other
- * devices (an after-hook, so the new password is already committed). Retried
- * and logged exactly like {@link revokeCredentialsAfterPasswordReset}; the
- * user's recovery from a final failure is to change the password again.
+ * Runs after a signed-in password change (an after-hook, so the new password
+ * is already committed). Retried and logged exactly like
+ * {@link revokeCredentialsAfterPasswordReset}; the user's recovery from a
+ * final failure is to change the password again.
+ *
+ * The password the outstanding reset links were minted against is gone, so
+ * every one of them is revoked on EVERY successful change (a link is a live
+ * takeover credential whether or not the user believes the old password
+ * leaked). With `revokeOtherSessions` the credential batch also runs — API
+ * keys, CLI logins and every session but the change's own — and the link
+ * cleanup keeps its own retry budget after it, mirroring the reset's failure
+ * precedence: the cleanup always runs, and the credential batch's error (if
+ * any) is the one rethrown.
+ *
+ * `createdAtLte` fences the deletion at the instant the request's password
+ * write lock was acquired (password-write-lock.ts): any reset link minted
+ * after that instant was minted while the lock was held — by an admin invite
+ * resend or a forgot-password mail against the OLD password — and is not a
+ * stale credential this change should revoke.
  */
 export async function revokeCredentialsAfterPasswordChange(
-  { userId, keepSessionToken }: PasswordChangeRevocationTarget,
-  { sleep = defaultSleep }: { sleep?: (ms: number) => Promise<void> } = {},
+  { userId, revokeOtherSessions, keepSessionToken }: PasswordChangeRevocationTarget,
+  {
+    sleep = defaultSleep,
+    createdAtLte,
+  }: { sleep?: (ms: number) => Promise<void>; createdAtLte?: Date } = {},
 ): Promise<void> {
-  await runRevocation(
-    "password-change",
-    userId,
-    () => [
-      ...cliCredentialRevocationWrites(userId),
-      // Every session but the one the change just issued to the device that
-      // made it (what `revokeOtherSessions` promises). Better-Auth deleted the
-      // others before it wrote the new hash; a password sign-in that inserted
-      // its session in between goes here (password-sign-in-fence.ts).
-      prisma.session.deleteMany({ where: { userId, token: { not: keepSessionToken } } }),
-    ],
-    sleep,
-  );
+  let credentialFailure: { error: unknown } | undefined;
+  if (revokeOtherSessions) {
+    try {
+      await runRevocation(
+        "password-change",
+        userId,
+        () => [
+          ...cliCredentialRevocationWrites(userId),
+          // Every session but the one the change just issued to the device
+          // that made it (what `revokeOtherSessions` promises). Better-Auth
+          // deleted the others before it wrote the new hash; a password
+          // sign-in that inserted its session in between goes here
+          // (password-sign-in-fence.ts).
+          prisma.session.deleteMany({ where: { userId, token: { not: keepSessionToken } } }),
+        ],
+        sleep,
+      );
+    } catch (error) {
+      credentialFailure = { error };
+    }
+  }
+  // Keep cleanup and its retry budget independent of the credential batch.
+  // Rebuild both the lock and deletion promises on every attempt; the fence is
+  // captured once, up front, so every attempt (and a caller without an
+  // explicit one) sees the same instant.
+  const fence = createdAtLte ?? new Date();
+  try {
+    await runRevocation(
+      "password-change link cleanup",
+      userId,
+      () => [lockSetPasswordLinks(userId), deleteResetLinks(userId, prisma, fence)],
+      sleep,
+      "other password-reset links may still be live. Invalidate them by hand.",
+    );
+  } catch (error) {
+    // Cleanup logs its own exhaustion; never replace the original failure.
+    if (!credentialFailure) throw error;
+  }
+  if (credentialFailure) throw credentialFailure.error;
 }
 
 /**
@@ -350,18 +394,28 @@ export async function quarantineUntrustedPasswordWrite(
   );
 }
 
-/** Who a finished password change revokes, and the session it keeps. */
-export type PasswordChangeRevocationTarget = { userId: string; keepSessionToken: string };
+/** Who a finished password change revokes, and the session it issued to keep. */
+export type PasswordChangeRevocationTarget = {
+  userId: string;
+  /** Whether the change signed out the user's other sessions. */
+  revokeOtherSessions: boolean;
+  /** The session the change issued to the device that made it (only with `revokeOtherSessions`). */
+  keepSessionToken?: string;
+};
 
 const CHANGE_PASSWORD_PATH = "/change-password";
 
 /**
- * The user whose CLI credentials (and other sessions) a finished Better-Auth
- * request should revoke, with the session token the change issued to keep, or
- * `null`. Only a *successful* `/change-password` that asked to sign out
- * other sessions (`revokeOtherSessions: true`, which the web settings form
- * always sends) qualifies: a change that keeps other sessions alive is the
- * user saying the old password did not leak.
+ * The user whose standing credentials a finished Better-Auth request should
+ * revoke, with the session token the change issued to keep, if any. Every
+ * *successful* `/change-password` qualifies (`returned` carries the `user`):
+ *
+ * - a change that signed out other sessions (`revokeOtherSessions: true`,
+ *   which the web settings form always sends) also revokes CLI credentials and
+ *   every other session, keeping the one it issued;
+ * - a change that kept other sessions alive still revokes the user's
+ *   `reset-password:` links: the password they were minted against is gone, so
+ *   each is a live takeover credential regardless.
  *
  * `returned` is the endpoint's result as an after-hook sees it: the JSON body
  * (`{ token, user }`) on success, an `APIError` on failure — which has no
@@ -374,13 +428,16 @@ export function passwordChangeRevocationTarget(ctx: {
   returned?: unknown;
 }): PasswordChangeRevocationTarget | null {
   if (ctx.path !== CHANGE_PASSWORD_PATH) return null;
-  if (!isRecord(ctx.body) || ctx.body.revokeOtherSessions !== true) return null;
   if (!isRecord(ctx.returned) || !isRecord(ctx.returned.user)) return null;
   const id = ctx.returned.user.id;
-  const token = ctx.returned.token;
   if (typeof id !== "string" || id.length === 0) return null;
-  if (typeof token !== "string" || token.length === 0) return null;
-  return { userId: id, keepSessionToken: token };
+  const revokeOtherSessions = isRecord(ctx.body) && ctx.body.revokeOtherSessions === true;
+  if (!revokeOtherSessions) return { userId: id, revokeOtherSessions };
+  const token = ctx.returned.token;
+  if (typeof token !== "string" || token.length === 0) {
+    return { userId: id, revokeOtherSessions };
+  }
+  return { userId: id, revokeOtherSessions, keepSessionToken: token };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

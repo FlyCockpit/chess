@@ -555,14 +555,21 @@ if (env.NODE_ENV === "production") {
 // Every runner connect, action and heartbeat rechecks durable account authority.
 const runnerWebSocket = createRunnerWebSocketRuntime({ isOwnerActive });
 lifecycle.addTransportDrain(() => runnerWebSocket.stop());
+// Both auth-email dispatchers drain in parallel against the ONE post-HTTP
+// budget: awaiting them sequentially would let two stalled dispatchers hold
+// shutdown for up to 2x budgetMs. drain() never rejects (it settles in-flight
+// tasks via allSettled), so Promise.all cannot swallow the other drain's
+// warning — each incomplete drain still warns independently below.
 lifecycle.addPostHttpDrain(async (budgetMs) => {
-  const drained = await drainVerificationEmailDeliveries(budgetMs);
-  if (!drained) {
+  const [verificationDrained, resetDrained] = await Promise.all([
+    drainVerificationEmailDeliveries(budgetMs),
+    drainResetEmailDeliveries(budgetMs),
+  ]);
+  if (!verificationDrained) {
     console.warn(
       `[server] Verification email drain incomplete after ${budgetMs}ms (${pendingVerificationEmailDeliveries()} in flight)`,
     );
   }
-  const resetDrained = await drainResetEmailDeliveries(budgetMs);
   if (!resetDrained) {
     console.warn(
       `[server] Reset email drain incomplete after ${budgetMs}ms (${pendingResetEmailDeliveries()} in flight)`,
