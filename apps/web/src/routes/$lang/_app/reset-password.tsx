@@ -17,7 +17,7 @@ import { newPasswordSchema, PASSWORD_MIN_LENGTH } from "@/lib/password-policy";
 import { ensureRouteQuery } from "@/lib/route-query";
 import { resolveRouteSession } from "@/lib/route-session";
 import { decideAnonymousOnlyRouteAccess } from "@/lib/route-session-access";
-import { friendly, isRateLimit } from "@/utils/friendly-error";
+import { friendly, isErrorCode, isRateLimit } from "@/utils/friendly-error";
 import { orpc } from "@/utils/orpc";
 
 export const Route = createFileRoute("/$lang/_app/reset-password")({
@@ -152,14 +152,13 @@ function ResetPasswordPage() {
   );
 }
 
-/** `setup.claimFirstAdmin` refused the link itself (expired, replaced, used). */
+/**
+ * `setup.claimFirstAdmin` refused the link itself (expired, replaced, used).
+ * The address being taken is NOT a dead link — the link stays live so the
+ * operator can fix the address — see SETUP_EMAIL_TAKEN below.
+ */
 function isSetupLinkInvalid(error: unknown): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    "code" in error &&
-    error.code === "SETUP_LINK_INVALID"
-  );
+  return isErrorCode(error, "SETUP_LINK_INVALID");
 }
 
 function ResetPasswordForm({
@@ -195,6 +194,15 @@ function ResetPasswordForm({
         // Setup links are re-issued from the deploy, never "requested": match the card.
         toast.error(t("auth:resetPassword.setup.invalidTitle"));
         onTokenRejected();
+        return false;
+      }
+      if (isErrorCode(err, "SETUP_EMAIL_TAKEN")) {
+        // The claim answered 409 SETUP_EMAIL_TAKEN (routers/setup.ts): the
+        // SETUP_KEY link is fine, only the address is now taken. The link
+        // stays live — a re-issued link is printed from the deploy, not
+        // requested — so the form stays up with the same token and only a
+        // toast explains the conflict.
+        toast.error(t("auth:resetPassword.setup.emailTaken"));
         return false;
       }
       toast.error(friendly(err));

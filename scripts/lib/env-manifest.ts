@@ -1329,6 +1329,18 @@ export const ENV_VARS: EnvVar[] = [
     source: "manual",
     example: "http://localhost:3000",
   },
+  {
+    key: "VITE_DEVTOOLS",
+    group: "web",
+    file: "web",
+    source: "manual",
+    example: "1",
+    comment: [
+      "Opt into the TanStack Router/Query devtools during `vite dev`.",
+      "Dev-only: it does nothing in a production build or preview, which never",
+      "include the devtools bundle regardless of this value.",
+    ],
+  },
 ];
 
 // ---------------------------------------------------------------------------

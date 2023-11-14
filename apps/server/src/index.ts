@@ -16,8 +16,10 @@ import { retryableBusyInterceptor } from "@cockpit-chess/api/lib/owner-busy";
 import { appRouter } from "@cockpit-chess/api/routers/index";
 import {
   auth,
+  drainResetEmailDeliveries,
   drainVerificationEmailDeliveries,
   passwordPepper,
+  pendingResetEmailDeliveries,
   pendingVerificationEmailDeliveries,
   type Session,
 } from "@cockpit-chess/auth";
@@ -560,6 +562,12 @@ lifecycle.addPostHttpDrain(async (budgetMs) => {
       `[server] Verification email drain incomplete after ${budgetMs}ms (${pendingVerificationEmailDeliveries()} in flight)`,
     );
   }
+  const resetDrained = await drainResetEmailDeliveries(budgetMs);
+  if (!resetDrained) {
+    console.warn(
+      `[server] Reset email drain incomplete after ${budgetMs}ms (${pendingResetEmailDeliveries()} in flight)`,
+    );
+  }
 });
 mountRunnerWsRoutes(app, {
   runtime: runnerWebSocket.runtime,
@@ -745,13 +753,19 @@ if (env.NODE_ENV === "production") {
   });
 }
 
-await syncPasswordPepper(prisma, passwordPepper);
+// First-admin bootstrap DB work waits for dependency readiness inside
+// lifecycle.beforeListen (below): a cold boot must not touch Postgres from
+// module scope before waitForDependency has confirmed it is reachable.
+lifecycle.beforeListen(async () => {
+  await syncPasswordPepper(prisma, passwordPepper);
+});
 
 // First-admin bootstrap: when no administrator exists (and FORCE_SSO is off),
 // issue a short-lived one-time token (stored as SHA-256 digest only), print it
 // under `[bootstrap]` for the browser `/setup` flow, and re-print that same
 // unclaimed notice every 5 minutes until an admin exists or the token expires.
-if (!lifecycle.isShuttingDown()) {
+lifecycle.beforeListen(async () => {
+  if (lifecycle.isShuttingDown()) return;
   try {
     await issueBootstrapTokenIfNeeded({
       forceSso: FORCE_SSO,
@@ -764,7 +778,7 @@ if (!lifecycle.isShuttingDown()) {
       `[bootstrap] Could not initialize first-admin setup token (${errLabel}); restart once the database is reachable.`,
     );
   }
-}
+});
 
 await lifecycle.start((onListening) =>
   serve(

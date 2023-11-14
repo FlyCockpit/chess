@@ -260,7 +260,7 @@ describe("claimFirstAdmin", () => {
     links({ id: "v1" }, { value: EMAIL });
     adminExists(false);
     db.user.findUnique.mockResolvedValueOnce({ id: "signed-up" });
-    expect((await claim()).kind).toBe("invalid_token");
+    expect((await claim()).kind).toBe("email_taken");
     expect(db.user.create).not.toHaveBeenCalled();
     expect(db.user.findUnique).toHaveBeenCalledWith({
       where: { email: EMAIL },
@@ -268,11 +268,27 @@ describe("claimFirstAdmin", () => {
     });
   });
 
-  it("treats a sign-up that wins the unique email mid-claim as a dead link", async () => {
+  // Fixable operator error: the link is NOT burned, so the operator can fix
+  // the address conflict (or free it) and retry the same link. Mirrors
+  // claimBootstrapAdmin's email_taken behavior.
+  it("returns email_taken without burning the link when the address is gone", async () => {
+    links({ id: "v1" }, { value: EMAIL });
+    adminExists(false);
+    db.user.findUnique.mockResolvedValueOnce({ id: "signed-up" });
+
+    expect(await claim()).toEqual({ kind: "email_taken" });
+
+    expect(db.user.create).not.toHaveBeenCalled();
+    expect(db.account.create).not.toHaveBeenCalled();
+    // The setup link stays spendable: no purge on a fixable error.
+    expect(db.verification.deleteMany).not.toHaveBeenCalled();
+  });
+
+  it("treats a sign-up that wins the unique email mid-claim as email_taken", async () => {
     links({ id: "v1" }, { value: EMAIL });
     adminExists(false);
     db.user.create.mockRejectedValueOnce(Object.assign(new Error("unique"), { code: "P2002" }));
-    expect((await claim()).kind).toBe("invalid_token");
+    expect((await claim()).kind).toBe("email_taken");
     expect(db.account.create).not.toHaveBeenCalled();
   });
 

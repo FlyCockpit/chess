@@ -119,6 +119,15 @@ describe("setup.claimFirstAdmin", () => {
     expect(audits()[0]).toMatchObject({ outcome: "invalid_token" });
   });
 
+  it("answers SETUP_EMAIL_TAKEN (409) when the address is taken, distinct from a dead link", async () => {
+    claimFirstAdmin.mockResolvedValue({ kind: "email_taken" });
+    const error = await client.claimFirstAdmin(input).catch((e: unknown) => e);
+    expect(code(error)).toBe("SETUP_EMAIL_TAKEN");
+    expect(error).toMatchObject({ status: 409 });
+    // The audit outcome flows from result.kind unchanged.
+    expect(audits()[0]).toMatchObject({ outcome: "email_taken" });
+  });
+
   it("answers BAD_REQUEST for a password outside the policy", async () => {
     claimFirstAdmin.mockResolvedValue({ kind: "password_too_short" });
     await expect(client.claimFirstAdmin(input)).rejects.toSatisfy(

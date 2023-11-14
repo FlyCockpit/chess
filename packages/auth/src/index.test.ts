@@ -221,7 +221,8 @@ vi.mock("@cockpit-chess/mailer", () => ({
 }));
 
 const revocationDb = prismaStub;
-const { drainVerificationEmailDeliveries, passwordPepper } = await import("./index");
+const { drainResetEmailDeliveries, drainVerificationEmailDeliveries, passwordPepper } =
+  await import("./index");
 const { sendEmail } = await import("@cockpit-chess/mailer");
 const { withPasswordWriteLock } = await import("./password-write-lock");
 
@@ -724,25 +725,126 @@ describe("Better-Auth config", () => {
 
   // A spent link verifies the email only if it was mailed (password-reset-links.ts).
   it("records mailbox delivery before spending a forgot-password link", async () => {
+    envState.emailConfigured = true;
     recordResetLinkMailed.mockClear();
     vi.mocked(sendEmail).mockClear();
-    await options.emailAndPassword?.sendResetPassword?.({
-      user: { id: "u1", email: "ada@example.com" },
-      url: "https://app.example.test/api/auth/reset-password/tok",
-      token: "tok",
+    try {
+      await options.emailAndPassword?.sendResetPassword?.({
+        user: { id: "u1", email: "ada@example.com" },
+        url: "https://app.example.test/api/auth/reset-password/tok",
+        token: "tok",
+      });
+      await expect(drainResetEmailDeliveries(1_000)).resolves.toBe(true);
+      expect(recordResetLinkMailed).toHaveBeenCalledWith({
+        token: "tok",
+        userId: "u1",
+        email: "ada@example.com",
+      });
+      // Recorded only once the mail was handed over.
+      expect(vi.mocked(sendEmail).mock.invocationCallOrder[0]).toBeLessThan(
+        recordResetLinkMailed.mock.invocationCallOrder[0] ?? 0,
+      );
+    } finally {
+      envState.emailConfigured = false;
+    }
+  });
+
+  it("delivers forgot-password mail off the request path and resolves before SMTP", async () => {
+    envState.emailConfigured = true;
+    vi.mocked(sendEmail).mockReset();
+    let releaseSend!: () => void;
+    const sendBlocked = new Promise<void>((resolve) => {
+      releaseSend = resolve;
     });
-    expect(recordResetLinkMailed).toHaveBeenCalledWith({
-      token: "tok",
-      userId: "u1",
-      email: "ada@example.com",
+    let sendStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      sendStarted = resolve;
     });
-    // Recorded only once the mail was handed over.
-    expect(vi.mocked(sendEmail).mock.invocationCallOrder[0]).toBeLessThan(
-      recordResetLinkMailed.mock.invocationCallOrder[0] ?? 0,
+    vi.mocked(sendEmail).mockImplementationOnce(async () => {
+      sendStarted();
+      await sendBlocked;
+    });
+    const lookup = vi.spyOn(prismaStub.user, "findUnique");
+    try {
+      // The reset callback resolves without waiting on the blocked SMTP send,
+      // and the locale lookup happens only inside the background task —
+      // asserted synchronously, before any await lets the microtask run.
+      const request = options.emailAndPassword?.sendResetPassword?.({
+        user: { id: "u-bg", email: "reset-offpath@example.test" },
+        url: "https://app.example.test/api/auth/reset-password/tok-offpath",
+        token: "tok-offpath",
+      });
+      expect(lookup).not.toHaveBeenCalled();
+      expect(sendEmail).not.toHaveBeenCalled();
+      await expect(request).resolves.toBeUndefined();
+      await started;
+      expect(sendEmail).toHaveBeenCalledOnce();
+      expect(sendEmail).toHaveBeenCalledWith(
+        expect.objectContaining({
+          to: "reset-offpath@example.test",
+          subject: "Reset",
+        }),
+      );
+    } finally {
+      releaseSend();
+      await drainResetEmailDeliveries(1_000);
+      lookup.mockRestore();
+      vi.mocked(sendEmail).mockReset();
+      envState.emailConfigured = false;
+    }
+  });
+
+  it("catches background reset delivery errors without leaking recipient, URL, or token", async () => {
+    envState.emailConfigured = true;
+    vi.mocked(sendEmail).mockReset();
+    vi.mocked(sendEmail).mockRejectedValueOnce(
+      new Error("SMTP refused reset-secret@example.test tok-secret-999"),
     );
+    const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await expect(
+        options.emailAndPassword?.sendResetPassword?.({
+          user: { id: "u-err", email: "reset-secret@example.test" },
+          url: "https://app.example.test/api/auth/reset-password/tok-secret-999",
+          token: "tok-secret-999",
+        }),
+      ).resolves.toBeUndefined();
+      await expect(drainResetEmailDeliveries(1_000)).resolves.toBe(true);
+      expect(errorLog).toHaveBeenCalledOnce();
+      const logged = errorLog.mock.calls.flat().join(" ");
+      expect(logged).toContain("Error");
+      expect(logged).not.toContain("reset-secret@example.test");
+      expect(logged).not.toContain("tok-secret-999");
+      // A background send failure is not a record signal: nothing was mailed.
+      expect(recordResetLinkMailed).not.toHaveBeenCalled();
+    } finally {
+      errorLog.mockRestore();
+      vi.mocked(sendEmail).mockReset();
+      envState.emailConfigured = false;
+    }
+  });
+
+  it("skips reset delivery cleanly when SMTP is unconfigured", async () => {
+    envState.emailConfigured = false;
+    vi.mocked(sendEmail).mockReset();
+    const lookup = vi.spyOn(prismaStub.user, "findUnique");
+    try {
+      await options.emailAndPassword?.sendResetPassword?.({
+        user: { id: "u-no-smtp", email: "reset-nosmtp@example.test" },
+        url: "https://app.example.test/api/auth/reset-password/tok",
+        token: "tok",
+      });
+      await expect(drainResetEmailDeliveries(1_000)).resolves.toBe(true);
+      expect(sendEmail).not.toHaveBeenCalled();
+      expect(lookup).not.toHaveBeenCalled();
+      expect(recordResetLinkMailed).not.toHaveBeenCalled();
+    } finally {
+      lookup.mockRestore();
+    }
   });
 
   it("keeps a mailed reset link's request a success when recording it fails", async () => {
+    envState.emailConfigured = true;
     const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
     recordResetLinkMailed.mockRejectedValueOnce(new Error("db down"));
     try {
@@ -753,12 +855,14 @@ describe("Better-Auth config", () => {
           token: "tok",
         }),
       ).resolves.toBeUndefined();
+      await expect(drainResetEmailDeliveries(1_000)).resolves.toBe(true);
       expect(errorLog).toHaveBeenCalledWith(
         "[auth] recording a mailed reset link failed:",
         "Error: db down",
       );
     } finally {
       errorLog.mockRestore();
+      envState.emailConfigured = false;
     }
   });
 
@@ -1286,6 +1390,7 @@ describe("password recovery response privacy with the production proof fence", (
   });
 
   it("preserves active-account recovery and does not normalize unrelated origin or storage failures", async () => {
+    envState.emailConfigured = true;
     const { instance, db } = await realAuth({ fenceResetProofWrites: true });
     const active = person("recovery-active");
     db.user!.push(active);
@@ -1293,7 +1398,9 @@ describe("password recovery response privacy with the production proof fence", (
     const activeResponse = await requestReset(instance, active.email);
     expect(activeResponse.status).toBe(200);
     expect(db.verification!.filter((row) => row.value === active.id)).toHaveLength(1);
-    expect(sendEmail).toHaveBeenCalledOnce();
+    // Mail delivery runs off the request path; wait for the in-flight send.
+    await vi.waitFor(() => expect(sendEmail).toHaveBeenCalledOnce());
+    await drainResetEmailDeliveries(1_000);
     const refusedOrigin = await requestReset(
       instance,
       active.email,
@@ -1305,6 +1412,8 @@ describe("password recovery response privacy with the production proof fence", (
     expect(unavailable.status).toBe(500);
     expect(db.verification!.filter((row) => row.value === active.id)).toHaveLength(1);
     expect(sendEmail).toHaveBeenCalledOnce();
+    await drainResetEmailDeliveries(1_000);
+    envState.emailConfigured = false;
   });
 });
 
@@ -1907,6 +2016,7 @@ describe("user creation and activation on the real handler", { timeout: 20_000 }
 
     it("lets a mailed forgot-password link reset an active account", async () => {
       envState.signupEnabled = true;
+      envState.emailConfigured = true;
       const { db, instance, signUp } = await realAuth();
       await signUp("active@example.test");
       const row = db.user?.find((u) => u.email === "active@example.test");
@@ -1932,9 +2042,13 @@ describe("user creation and activation on the real handler", { timeout: 20_000 }
         }),
       );
       expect(requested.status).toBe(200);
+      // Delivery runs off the request path; wait for the mailed record, then
+      // drain so the in-flight task cannot leak into other tests.
       await vi.waitFor(() => expect(recordResetLinkMailed).toHaveBeenCalledTimes(1));
       const { token } = (recordResetLinkMailed.mock.calls[0]?.[0] ?? {}) as { token: string };
       await expect(recordResetLinkMailed.mock.results[0]?.value).resolves.toBe(true);
+      await drainResetEmailDeliveries(1_000);
+      envState.emailConfigured = false;
 
       const res = await resetPassword(instance, token);
       expect(res.status).toBe(200);

@@ -263,6 +263,55 @@ describe("createServerLifecycle", () => {
     expect(listen).not.toHaveBeenCalled();
   });
 
+  it("runs beforeListen hooks after dependency readiness and the worker, before the listener", async () => {
+    const { createServerLifecycle } = await import("./lifecycle");
+    const lifecycle = createServerLifecycle();
+    const order: string[] = [];
+    let workerReady = false;
+    state.start.mockImplementation(async () => {
+      order.push("worker-started");
+      workerReady = true;
+      return { isReady: () => workerReady, stop: state.stop };
+    });
+    lifecycle.beforeListen(() => {
+      expect(state.postgres).toHaveBeenCalled();
+      expect(state.redis).toHaveBeenCalled();
+      expect(workerReady).toBe(true);
+      order.push("hook-1");
+    });
+    lifecycle.beforeListen(async () => {
+      order.push("hook-2");
+    });
+    const listen = vi.fn(() => {
+      order.push("listen");
+      return { close: vi.fn(), closeIdleConnections: vi.fn() };
+    });
+    await lifecycle.start(listen);
+    expect(order).toEqual(["worker-started", "hook-1", "hook-2", "listen"]);
+    expect(listen).toHaveBeenCalledOnce();
+  });
+
+  it("refuses a beforeListen registration after shutdown has begun, and shuts down when a hook throws", async () => {
+    const { createServerLifecycle } = await import("./lifecycle");
+    const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      state.mode = "external";
+      const lifecycle = createServerLifecycle();
+      lifecycle.beforeListen(() => {
+        throw new Error("hook boom");
+      });
+      // start() reports the failure and shuts down (exit 1) instead of
+      // listening; it never rejects.
+      await lifecycle.start(() => ({ close: vi.fn(), closeIdleConnections: vi.fn() }));
+      expect(errorLog).toHaveBeenCalledWith("[server] Startup failed:", expect.any(Error));
+      expect(process.exit).toHaveBeenCalledWith(1);
+      // Post-shutdown registration is refused like onShutdown.
+      expect(() => lifecycle.beforeListen(() => {})).toThrow("cancelled");
+    } finally {
+      errorLog.mockRestore();
+    }
+  });
+
   it("runs onShutdown hooks once at shutdown start and isolates hook errors", async () => {
     state.mode = "external";
     const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});

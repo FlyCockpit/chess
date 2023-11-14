@@ -14,6 +14,7 @@ const {
   isBusyError,
   isCodeRejection,
   isCredentialRejection,
+  isErrorCode,
   signInFailureMessage,
 } = await import("./friendly-error");
 
@@ -62,6 +63,25 @@ describe("isCredentialRejection: only a wrong email or password is the user's in
     expect(isCredentialRejection({ status: 429, code: "TOO_MANY_REQUESTS" })).toBe(false);
     expect(isCredentialRejection(new TypeError("Failed to fetch"))).toBe(false);
     expect(isCredentialRejection(undefined)).toBe(false);
+  });
+});
+
+describe("isErrorCode: an oRPC error carrying an application code", () => {
+  it("matches the top-level code (the current oRPC shape)", () => {
+    expect(isErrorCode({ code: "SETUP_EMAIL_TAKEN", status: 409 }, "SETUP_EMAIL_TAKEN")).toBe(true);
+    expect(isErrorCode({ code: "SETUP_LINK_INVALID" }, "SETUP_EMAIL_TAKEN")).toBe(false);
+  });
+
+  it("matches the data.code envelope some oRPC versions document", () => {
+    expect(isErrorCode({ data: { code: "SETUP_EMAIL_TAKEN" } }, "SETUP_EMAIL_TAKEN")).toBe(true);
+    expect(isErrorCode({ data: { code: "OTHER" } }, "SETUP_EMAIL_TAKEN")).toBe(false);
+  });
+
+  it("accepts several codes and rejects non-errors", () => {
+    expect(isErrorCode({ code: "A" }, "X", "A", "B")).toBe(true);
+    expect(isErrorCode(new TypeError("Failed to fetch"), "SETUP_EMAIL_TAKEN")).toBe(false);
+    expect(isErrorCode(undefined, "SETUP_EMAIL_TAKEN")).toBe(false);
+    expect(isErrorCode("SETUP_EMAIL_TAKEN", "SETUP_EMAIL_TAKEN")).toBe(false);
   });
 });
 

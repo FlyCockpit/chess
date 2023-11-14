@@ -21,12 +21,15 @@ const state = vi.hoisted(() => ({
   runnerCreate: vi.fn(),
   runnerStop: vi.fn(async () => {}),
   onShutdown: vi.fn<(hook: () => void) => void>(),
+  beforeListen: vi.fn<(hook: () => Promise<void> | void) => void>(),
   addTransportDrain: vi.fn<(drain: () => Promise<void>) => void>(),
   addPostHttpDrain: vi.fn<(drain: (budgetMs: number) => Promise<void>) => void>(),
   drainVerificationEmailDeliveries: vi.fn<(timeoutMs?: number) => Promise<boolean>>(
     async () => true,
   ),
   pendingVerificationEmailDeliveries: vi.fn(() => 0),
+  drainResetEmailDeliveries: vi.fn<(timeoutMs?: number) => Promise<boolean>>(async () => true),
+  pendingResetEmailDeliveries: vi.fn(() => 0),
   websocket: undefined as { server: unknown } | undefined,
   runnerBegin: vi.fn(),
   shuttingDown: false,
@@ -54,8 +57,10 @@ vi.mock("@cockpit-chess/db", async () => {
 });
 vi.mock("@cockpit-chess/auth", () => ({
   auth: { api: { getSession: state.getSession }, handler: state.authHandler },
+  drainResetEmailDeliveries: state.drainResetEmailDeliveries,
   drainVerificationEmailDeliveries: state.drainVerificationEmailDeliveries,
   passwordPepper: state.passwordPepper,
+  pendingResetEmailDeliveries: state.pendingResetEmailDeliveries,
   pendingVerificationEmailDeliveries: state.pendingVerificationEmailDeliveries,
 }));
 vi.mock("@cockpit-chess/auth/account-deletion", () => ({ isOwnerActive: async () => true }));
@@ -105,8 +110,14 @@ vi.mock("@hono/node-server", () => ({
 }));
 vi.mock("./lifecycle.js", () => ({
   createServerLifecycle: () => ({
-    start: async (listen: () => unknown) => listen(),
+    // Mirrors the real ordering: run recorded beforeListen hooks in order
+    // (after dependency readiness) before admitting the listener.
+    start: async (listen: () => unknown) => {
+      for (const hook of beforeListenHooks) await hook();
+      listen();
+    },
     onShutdown: state.onShutdown,
+    beforeListen: state.beforeListen,
     addTransportDrain: state.addTransportDrain,
     addPostHttpDrain: state.addPostHttpDrain,
     trackRequest: <T>(run: () => T | Promise<T>) => run(),
@@ -184,6 +195,14 @@ const pepperSyncStarted = new Promise<void>((resolve) => {
 const pepperSyncPending = new Promise<void>((resolve) => {
   releasePepperSync = resolve;
 });
+// The entrypoint defers pepper sync and bootstrap-token issuance to
+// lifecycle.beforeListen hooks; the mocked lifecycle records them and runs
+// them inside start() before the listener is admitted (as the real lifecycle
+// does after its readiness waits).
+const beforeListenHooks: Array<() => Promise<void> | void> = [];
+state.beforeListen.mockImplementation((hook: () => Promise<void> | void) => {
+  beforeListenHooks.push(hook);
+});
 state.syncPasswordPepper.mockImplementationOnce(() => {
   notifyPepperSync();
   return pepperSyncPending;
@@ -194,8 +213,9 @@ const listenerBeforePepperSyncCompleted = state.fetch;
 const pepperSyncCalls = [...state.syncPasswordPepper.mock.calls];
 releasePepperSync();
 await startup;
-const runnerCreateCalls = [...state.runnerCreate.mock.calls];
+const beforeListenCalls = [...state.beforeListen.mock.calls];
 const bootstrapTokenCalls = [...state.issueBootstrapTokenIfNeeded.mock.calls];
+const runnerCreateCalls = [...state.runnerCreate.mock.calls];
 const shutdownHooks = [...state.onShutdown.mock.calls];
 const transportDrains = [...state.addTransportDrain.mock.calls];
 const postHttpDrains = [...state.addPostHttpDrain.mock.calls];
@@ -257,10 +277,18 @@ it("awaits password pepper synchronization before listening", async () => {
   expect(state.fetch).toBeDefined();
 });
 
-it("initializes the boot-log first-admin token at startup, wires shutdown stop, and disables SMTP adminBootstrapMarker without SMTP", () => {
+it("registers both DB-touching startup hooks on lifecycle.beforeListen before start", () => {
+  expect(beforeListenCalls).toHaveLength(2);
+  // The hooks must be registered before start() is invoked so the lifecycle
+  // runs them after its readiness waits and before the listener accepts.
+  expect(typeof beforeListenCalls[0]?.[0]).toBe("function");
+  expect(typeof beforeListenCalls[1]?.[0]).toBe("function");
   expect(bootstrapTokenCalls).toEqual([
     [{ forceSso: false, log: expect.any(Function), warn: expect.any(Function) }],
   ]);
+});
+
+it("initializes the boot-log first-admin token at startup, wires shutdown stop, and disables SMTP adminBootstrapMarker without SMTP", () => {
   const opts = bootstrapTokenCalls[0]?.[0] as {
     log: (message: string) => void;
     warn: (message: string) => void;
@@ -310,17 +338,15 @@ describe("production access-log and bootstrap reminder wiring", () => {
   });
 
   it("skips bootstrap token issuance once shutdown has already begun", async () => {
-    const bootStart = source.indexOf(
-      "if (!lifecycle.isShuttingDown()) {\n  try {\n    await issueBootstrapTokenIfNeeded({",
-    );
-    const bootEnd = source.indexOf("\n}\n", bootStart) + "\n}".length;
+    const bootStart = source.indexOf("lifecycle.beforeListen(async () => {");
+    const bootEnd = source.indexOf("\n});", bootStart) + "\n});".length;
     if (bootStart < 0 || bootEnd <= bootStart) {
       throw new Error("Bootstrap token initialization missing");
     }
     const issueBootstrapTokenIfNeeded = vi.fn(async () => ({ kind: "admin_exists" as const }));
     await runInNewContext(`(async () => {\n${source.slice(bootStart, bootEnd)}\n})()`, {
       FORCE_SSO: false,
-      lifecycle: { isShuttingDown: () => true },
+      lifecycle: { isShuttingDown: () => true, beforeListen: () => {} },
       issueBootstrapTokenIfNeeded,
       console: { log: vi.fn(), warn: vi.fn(), error: vi.fn() },
     });
@@ -713,10 +739,31 @@ it("registers verification email drain on post-HTTP shutdown and logs sanitized 
   try {
     await drainHook?.(1_500);
     expect(state.drainVerificationEmailDeliveries).toHaveBeenCalledWith(1_500);
+    expect(state.drainResetEmailDeliveries).toHaveBeenCalledWith(1_500);
     expect(warn).toHaveBeenCalledOnce();
     const message = String(warn.mock.calls[0]?.[0]);
     expect(message).toContain("1500ms");
     expect(message).toContain("2 in flight");
+  } finally {
+    warn.mockRestore();
+  }
+});
+
+it("drains reset email deliveries on post-HTTP shutdown and warns with the in-flight count on timeout", async () => {
+  const drainHook = postHttpDrains[0]?.[0];
+  expect(drainHook).toBeTypeOf("function");
+
+  state.drainResetEmailDeliveries.mockResolvedValueOnce(false);
+  state.pendingResetEmailDeliveries.mockReturnValueOnce(3);
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    await drainHook?.(1_500);
+    expect(state.drainResetEmailDeliveries).toHaveBeenCalledWith(1_500);
+    expect(warn).toHaveBeenCalledOnce();
+    const message = String(warn.mock.calls[0]?.[0]);
+    expect(message).toContain("Reset email drain incomplete");
+    expect(message).toContain("1500ms");
+    expect(message).toContain("3 in flight");
   } finally {
     warn.mockRestore();
   }

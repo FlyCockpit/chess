@@ -152,6 +152,59 @@ const verificationEmailDelivery = createVerificationEmailDispatcher(
 export const drainVerificationEmailDeliveries = verificationEmailDelivery.drain;
 export const pendingVerificationEmailDeliveries = verificationEmailDelivery.inFlightCount;
 
+// Same dispatcher primitive as verification mail, for forgot-password mail: a
+// `request-password-reset` call that awaited SMTP on its request path would
+// turn SMTP latency into an account-existence signal (and slow Better-Auth's
+// uniform 200 response). The reset callback instead schedules the lookup, send
+// and mailed-record write off the request path, mirroring sendVerificationEmail.
+const resetEmailDelivery = createVerificationEmailDispatcher(
+  async ({ userId, email, url, token, locale }) => {
+    if (!isEmailConfigured()) return;
+    // Better-Auth's sendResetPassword callback types `user` against the base
+    // user shape, so `locale` (an additionalField) isn't on it. Resolve it via
+    // Prisma inside the background task (payload carries the callback value,
+    // which is undefined) so neither the DB query nor SMTP I/O sits on the
+    // HTTP request path. The renderer falls back to en-US.
+    const resolvedLocale =
+      typeof locale === "string" && locale.length > 0
+        ? locale
+        : ((
+            await prisma.user.findUnique({
+              where: { id: userId },
+              select: { locale: true },
+            })
+          )?.locale ?? "en-US");
+    const { subject, html } = renderResetPassword({ url, locale: resolvedLocale });
+    await sendEmail({ to: email, subject, html });
+    // The link went to the mailbox, so spending it proves the address, and
+    // it stays spendable once the account is active (password-reset-links.ts).
+    // Record AFTER the send, in the same background task: the mail is already
+    // out, so a failed record must not fail (nor re-reveal) anything. The link
+    // then counts as not mailed (refused for an active account, fail closed);
+    // the user requests another.
+    try {
+      await recordResetLinkMailed({ token: token ?? "", userId, email });
+    } catch (err) {
+      // Sanitized: never the recipient address, token or raw error text — a
+      // background failure must not leak details into logs (or look like an
+      // enumeration answer; the HTTP response already returned a neutral 200).
+      console.error(
+        "[auth] recording a mailed reset link failed:",
+        err instanceof Error ? `${err.name}: ${err.message}` : "unknown error",
+      );
+    }
+  },
+  {
+    onError: (error) => {
+      const kind = error instanceof Error ? error.constructor.name : "UnknownError";
+      console.error(`[auth] reset email delivery failed (${kind})`);
+    },
+  },
+);
+
+export const drainResetEmailDeliveries = resetEmailDelivery.drain;
+export const pendingResetEmailDeliveries = resetEmailDelivery.inFlightCount;
+
 export const auth = betterAuth({
   appName: twoFactorIssuer,
   // Global adapter transactions remain off for signup locale visibility and SMTP.
@@ -230,42 +283,14 @@ export const auth = betterAuth({
     // invites mint their own, longer-lived set-password token through the same
     // `reset-password:` verification rows (packages/api/src/lib/set-password-link.ts).
     sendResetPassword: async ({ user, url, token }) => {
-      // Same locale-resolution dance as sendVerificationEmail: Better-Auth's
-      // callback `user` is typed against the base user shape, so `locale`
-      // (an additionalField) isn't on it. Fetch the row via Prisma so the
-      // reset email routes through the recipient's preferred locale (the
-      // renderer falls back to en-US for any unsupported / missing value).
-      //
-      // `url` already points at Better-Auth's /api/auth/reset-password/:token
-      // endpoint, which validates the token and redirects to the `redirectTo`
-      // passed by the client (the web /$lang/reset-password page) with
-      // `?token=` appended (or `?error=INVALID_TOKEN` on a bad token).
-      const row = await prisma.user.findUnique({
-        where: { id: user.id },
-        select: { locale: true },
-      });
-      const { subject, html } = renderResetPassword({
-        url,
-        locale: row?.locale ?? "en-US",
-      });
-      await sendEmail({
-        to: user.email,
-        subject,
-        html,
-      });
-      // The link went to the mailbox, so spending it proves the address, and
-      // it stays spendable once the account is active (password-reset-links.ts).
-      // The mail is already out: a failed record must not fail the request. The
-      // link then counts as not mailed (refused for an active account, fail
-      // closed); the user requests another.
-      try {
-        await recordResetLinkMailed({ token, userId: user.id, email: user.email });
-      } catch (err) {
-        console.error(
-          "[auth] recording a mailed reset link failed:",
-          err instanceof Error ? `${err.name}: ${err.message}` : "unknown error",
-        );
-      }
+      // Deliver off the request path (schedule() returns synchronously; the
+      // locale lookup, render, SMTP send and mailed-record write all run in
+      // the background task, mirroring sendVerificationEmail) so SMTP latency
+      // can never distinguish a known address from an unknown one: the request
+      // answers Better-Auth's neutral response either way. The token rides in
+      // the payload so the mailed-record write keeps its send-then-record
+      // ordering inside the background task.
+      resetEmailDelivery.schedule({ userId: user.id, email: user.email, url, token });
     },
   },
   emailVerification: {

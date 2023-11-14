@@ -80,9 +80,28 @@ export const appRouter = {
     };
   }),
   privateData: protectedProcedure.handler(({ context }) => {
+    // Explicit pick-list, not `context.session?.user`: the raw session user is
+    // Better-Auth's full row (banned/banExpires, deletionState/cursor/attempts,
+    // operationalAlerts, ...) and this procedure is the only RPC that would
+    // hand it to every signed-in client. Narrow to the fields the web client
+    // actually renders/uses.
+    const user = context.session?.user;
     return {
       message: "This is private",
-      user: context.session?.user,
+      ...(user
+        ? {
+            user: {
+              id: user.id,
+              email: user.email,
+              name: user.name,
+              emailVerified: user.emailVerified,
+              role: user.role,
+              twoFactorEnabled: user.twoFactorEnabled,
+              locale: user.locale,
+              image: user.image,
+            },
+          }
+        : {}),
     };
   }),
   auth: authRouter,
