@@ -15,22 +15,22 @@
     "package:npm": "tsx scripts/package.ts"
   },
   "dependencies": {
-    "@orpc/client": "catalog:",
-    "@cockpit-chess/config": "workspace:*",
-    "commander": "^15.1.0",
     "@cockpit-chess/chess": "workspace:*",
-    "@orpc/server": "catalog:",
-    "zod": "catalog:",
-    "i18next": "catalog:",
+    "@cockpit-chess/config": "workspace:*",
     "@cockpit-chess/locales": "workspace:*",
-    "ws": "catalog:"
+    "@orpc/client": "catalog:",
+    "@orpc/server": "catalog:",
+    "commander": "^15.1.0",
+    "i18next": "catalog:",
+    "ws": "catalog:",
+    "zod": "catalog:"
   },
   "devDependencies": {
     "@cockpit-chess/api": "workspace:*",
-    "@types/node": "catalog:",
+    "@types/node": "26.6.11",
     "@types/ws": "catalog:",
     "tsx": "catalog:",
     "typescript": "catalog:",
-    "vitest": "catalog:"
+    "vitest": "5.1.2"
   }
 }

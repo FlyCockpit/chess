@@ -17,22 +17,22 @@
   "dependencies": {
     "@cockpit-chess/api": "workspace:*",
     "@cockpit-chess/auth": "workspace:*",
+    "@cockpit-chess/chess": "workspace:*",
     "@cockpit-chess/db": "workspace:*",
     "@cockpit-chess/env": "workspace:*",
     "@cockpit-chess/mailer": "workspace:*",
     "@cockpit-chess/queue": "workspace:*",
     "bullmq": "catalog:",
     "ioredis": "catalog:",
-    "@cockpit-chess/chess": "workspace:*",
     "stockfish": "catalog:"
   },
   "devDependencies": {
     "@cockpit-chess/config": "workspace:*",
-    "@types/node": "catalog:",
+    "@types/node": "26.6.11",
     "tsdown": "catalog:",
     "tsx": "catalog:",
     "typescript": "catalog:",
-    "vitest": "catalog:",
+    "vitest": "5.1.2",
     "vitest-mock-extended": "catalog:"
   }
 }

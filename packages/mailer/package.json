@@ -19,9 +19,9 @@
   },
   "devDependencies": {
     "@cockpit-chess/config": "workspace:*",
-    "@types/node": "catalog:",
+    "@types/node": "26.6.11",
     "@types/nodemailer": "catalog:",
     "typescript": "catalog:",
-    "vitest": "catalog:"
+    "vitest": "5.1.2"
   }
 }

@@ -13,32 +13,32 @@
     "test": "vitest run --config ../../vitest.config.ts --passWithNoTests"
   },
   "dependencies": {
+    "@cockpit-chess/api": "workspace:*",
+    "@cockpit-chess/auth": "workspace:*",
+    "@cockpit-chess/chess": "workspace:*",
+    "@cockpit-chess/db": "workspace:*",
+    "@cockpit-chess/env": "workspace:*",
+    "@cockpit-chess/queue": "workspace:*",
     "@hono/node-server": "^2.1.6",
     "@orpc/openapi": "catalog:",
     "@orpc/server": "catalog:",
     "@orpc/zod": "catalog:",
-    "@cockpit-chess/api": "workspace:*",
-    "@cockpit-chess/chess": "workspace:*",
-    "@cockpit-chess/auth": "workspace:*",
-    "@cockpit-chess/db": "workspace:*",
-    "@cockpit-chess/env": "workspace:*",
-    "@cockpit-chess/queue": "workspace:*",
     "better-auth": "catalog:",
     "hono": "catalog:",
     "rate-limiter-flexible": "catalog:",
-    "zod": "catalog:",
-    "worker": "workspace:*",
     "stockfish": "catalog:",
-    "ws": "catalog:"
+    "worker": "workspace:*",
+    "ws": "catalog:",
+    "zod": "catalog:"
   },
   "devDependencies": {
     "@cockpit-chess/config": "workspace:*",
-    "@types/node": "catalog:",
+    "@types/node": "26.6.11",
     "@types/ws": "catalog:",
     "tsdown": "catalog:",
     "tsx": "catalog:",
     "typescript": "catalog:",
-    "vitest": "catalog:",
+    "vitest": "5.1.2",
     "vitest-mock-extended": "catalog:"
   }
 }

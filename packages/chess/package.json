@@ -23,14 +23,14 @@
   "dependencies": {
     "@cockpit-chess/agent-runtime": "workspace:*",
     "chess.js": "catalog:",
-    "zod": "catalog:",
     "js-tiktoken": "1.0.21",
-    "stockfish": "catalog:"
+    "stockfish": "catalog:",
+    "zod": "catalog:"
   },
   "devDependencies": {
     "@cockpit-chess/config": "workspace:*",
-    "@types/node": "catalog:",
+    "@types/node": "26.6.11",
     "typescript": "catalog:",
-    "vitest": "catalog:"
+    "vitest": "5.1.2"
   }
 }

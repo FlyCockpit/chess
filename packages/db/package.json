@@ -26,18 +26,18 @@
     "test": "vitest run --config ../../vitest.config.ts --passWithNoTests"
   },
   "dependencies": {
+    "@cockpit-chess/env": "workspace:*",
     "@prisma/adapter-pg": "^7.10.1",
     "@prisma/client": "catalog:",
-    "@cockpit-chess/env": "workspace:*",
     "dotenv": "catalog:",
     "pg": "catalog:",
-    "zod": "catalog:",
-    "prisma": "catalog:"
+    "prisma": "catalog:",
+    "zod": "catalog:"
   },
   "devDependencies": {
-    "@types/pg": "^8.23.1",
     "@cockpit-chess/config": "workspace:*",
+    "@types/pg": "^8.23.1",
     "typescript": "catalog:",
-    "vitest": "catalog:"
+    "vitest": "5.1.2"
   }
 }
