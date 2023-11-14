@@ -100,7 +100,11 @@ overrides:
   "@modelcontextprotocol/sdk@>=1.12 <1.31.0": ">=1.31.0 <2" # GHSA-6qxp-vccf-f47h (OAuth disclosure)
   nanoid@>=3 <3.3.18: ">=3.3.18 <4" # GHSA-2v37-7h3g-55p8 (DoS)
   deepmerge-ts@>=7 <8: ">=8.0.0 <9" # GHSA-ggr8-5vv4-36mx (stack exhaustion)
-  mysql2@<3.22.0: ">=3.22.0" # GHSA-3f6p-5ww8-9rcr (auth plugin downgrade)
+  # GHSA-3f6p-5ww8-9rcr (auth plugin downgrade) needed a >=3.22.0 floor;
+  # GHSA-f763-mv98-7rv9 / CVE-2026-139877 (SQL injection under
+  # NO_BACKSLASH_ESCAPES) is patched in 3.25.0, so the floor moves again.
+  # Reached transitively via better-auth's optional mysql2 peer (prisma, web).
+  mysql2@<3.25.0: ">=3.25.0"
   "@xmldom/xmldom@<0.9.12": ">=0.9.12" # GHSA-2883-xcg3-v3hh (entity expansion DoS)
   # GHSA-7589-6fvf-x4pw (ReDoS in Schema.TemplateLiteral), patched in 3.22.1.
   # @prisma/config pins effect exactly (3.20.0, still in 7.10.x); scoped to the
