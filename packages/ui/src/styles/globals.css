@@ -204,15 +204,20 @@
   --cc-dot: oklch(0.6 0.06 85);
   --cc-focus: oklch(0.55 0.15 70);
   /* A model's legal-move lookup on the board (.cc-lookup-*): the board keeps one
-   * palette in both themes, so these carry the same values in both. A dark mark
-   * with a light halo reads on the light and the dark squares alike. */
-  --cc-lookup-mark: oklch(0.34 0.14 262);
+   * palette in both themes, so these carry the same values in both. The board's
+   * dark square is a red, where the old L0.34 mark fell to 2.6:1: a deeper mark
+   * with a light halo reads on the light green and the dark red squares alike
+   * (3.2:1 and 10.7:1; lib/theme-contrast.test.ts pins the numbers). */
+  --cc-lookup-mark: oklch(0.28 0.13 262);
   --cc-lookup-halo: oklch(0.98 0.01 95 / 0.92);
   --cc-lookup-fill: oklch(0.66 0.15 255 / 0.5);
-  /* A rejected attempt on the board (.cc-illegal-*): the light theme's --destructive
-   * red, one value in both themes because it sits on the fixed board; the halo keeps
-   * it readable on dark squares, the light text reads 4.5:1 on it. */
-  --cc-illegal-mark: oklch(0.577 0.245 27.325);
+  /* A rejected attempt on the board (.cc-illegal-*): a deep red one value in both
+   * themes, because it sits on the fixed board. It is no longer --destructive, which
+   * is within 1.02:1 of the red square and vanished on it (0.07 ΔE); this deep red
+   * clears 3:1 on the red square (3.3:1) and 10.9:1 on the light green one, its
+   * light halo brackets it on the light square, and the light caption text reads
+   * 14.8:1 on it. */
+  --cc-illegal-mark: oklch(0.28 0.11 20);
   --cc-illegal-halo: oklch(0.98 0.01 95 / 0.92);
   --cc-illegal-fg: oklch(0.99 0.004 95);
 }
@@ -243,13 +248,11 @@
   --cc-hero-shadow: oklch(0.05 0.02 180 / 0.6);
   --cc-dot: oklch(0.7 0.06 85);
   --cc-focus: oklch(0.75 0.2 80);
-  --cc-lookup-mark: oklch(0.34 0.14 262);
+  --cc-lookup-mark: oklch(0.28 0.13 262);
   --cc-lookup-halo: oklch(0.98 0.01 95 / 0.92);
   --cc-lookup-fill: oklch(0.66 0.15 255 / 0.5);
-  /* A rejected attempt on the board (.cc-illegal-*): the light theme's --destructive
-   * red, one value in both themes because it sits on the fixed board; the halo keeps
-   * it readable on dark squares, the light text reads 4.5:1 on it. */
-  --cc-illegal-mark: oklch(0.577 0.245 27.325);
+  /* The same deep red as the light theme: the board is one palette in both. */
+  --cc-illegal-mark: oklch(0.28 0.11 20);
   --cc-illegal-halo: oklch(0.98 0.01 95 / 0.92);
   --cc-illegal-fg: oklch(0.99 0.004 95);
 }

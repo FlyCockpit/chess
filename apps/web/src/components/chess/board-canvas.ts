@@ -9,9 +9,11 @@ import { PIECE_PATHS, PIECE_VIEWBOX } from "./piece-paths";
 export type Canvas2D = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
 
 export const BOARD_COLORS = {
-  light: "#dfe4cd",
-  dark: "#5a7d69",
-  lastMove: "rgba(246, 214, 92, 0.5)",
+  // The DOM board's Christmas squares (.cc-light / .cc-dark in index.css),
+  // measured there: the dark square is a red, the last-move gold reads on both.
+  light: "#bce3c3",
+  dark: "#cb4641",
+  lastMove: "rgba(196, 161, 30, 0.45)",
   whitePiece: "#fffdf3",
   ink: "#182520",
 } as const;
@@ -31,12 +33,13 @@ function piecePath(type: PieceSymbol) {
 /**
  * Marks on the board, matching the DOM board's tokens (--cc-illegal-*, --cc-lookup-*
  * in globals.css): a rejected attempt's red ring, a lookup's dots. One palette, like
- * the squares.
+ * the squares. Both marks sit on the red square as well as the light green one, so
+ * they are the deep red and deep blue those tokens carry (3.3:1 and 3.2:1 on red).
  */
 export const MARK_COLORS = {
-  illegal: "#e7000b",
+  illegal: "#520210",
   halo: "rgba(250, 249, 240, 0.92)",
-  lookup: "#22408f",
+  lookup: "#002067",
   lookupFill: "rgba(90, 140, 230, 0.5)",
 } as const;
 

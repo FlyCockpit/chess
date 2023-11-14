@@ -414,32 +414,44 @@
   cursor: default;
   opacity: 1;
 }
+/* The focus ring keeps the old amber's hue (80) at a bronze depth that clears 3:1 on
+ * both squares (11.1:1 on the light green, 3.4:1 on the dark red). The 3px amber it
+ * replaced was 1.61:1 on the light square, so focus barely showed where it landed. */
 .cc-square:focus-visible {
   /* theme-exempt: board squares and pieces keep one palette in both themes */
-  outline: 3px solid oklch(0.75 0.2 80);
+  outline: 3px solid oklch(0.26 0.05 80);
   outline-offset: -3px;
   z-index: 2;
 }
+/* The Christmas board: a light evergreen square alternates with a deep garnet one,
+ * the same in light and dark mode (theme-exempt). One value per colour, tuned to the
+ * measurements in lib/theme-contrast.test.ts: the squares are 3.32:1 apart, so the
+ * board reads as a board without becoming a checkerboard, and every mark and piece
+ * below clears 3:1 on both of them. */
 .cc-light {
   /* theme-exempt: board squares and pieces keep one palette in both themes */
-  background: oklch(0.86 0.026 100);
+  background: oklch(0.88 0.06 150);
   /* theme-exempt: board squares and pieces keep one palette in both themes */
   color: oklch(0.38 0.03 160);
 }
 .cc-dark {
   /* theme-exempt: board squares and pieces keep one palette in both themes */
-  background: oklch(0.49 0.055 160);
+  background: oklch(0.58 0.17 26);
   /* theme-exempt: board squares and pieces keep one palette in both themes */
-  color: oklch(0.85 0.025 100);
+  color: oklch(0.94 0.015 100);
 }
+/* Last move and selection: one gold wash at two strengths, so the selected square is
+ * always the stronger of the two. A 35 % amber wash had almost no presence on the
+ * light square (0.06 ΔE); the gold reads on both (0.10 ΔE for the last move, 0.18 for
+ * the selection) and leaves every piece at 4.1:1 or better. */
 .cc-selected,
 .cc-last {
   /* theme-exempt: board squares and pieces keep one palette in both themes */
-  box-shadow: inset 0 0 0 100px oklch(0.82 0.15 95 / 0.35);
+  box-shadow: inset 0 0 0 100px oklch(0.72 0.14 92 / 0.45);
 }
 .cc-selected {
   /* theme-exempt: board squares and pieces keep one palette in both themes */
-  box-shadow: inset 0 0 0 100px oklch(0.84 0.18 90 / 0.65);
+  box-shadow: inset 0 0 0 100px oklch(0.72 0.14 92 / 0.85);
 }
 .cc-piece {
   /* An inline SVG the size of its square (piece-paths.ts: each outline is already
@@ -512,19 +524,27 @@
   bottom: 0.1875rem;
   right: 0.25rem;
 }
+/* An opaque dark core inside a light halo, the idiom the lookup and illegal marks use:
+ * the 35 %-alpha dot it replaced fell to 1.75:1 on the dark red square. */
 .cc-target {
   width: 24%;
   aspect-ratio: 1;
   /* theme-exempt: board squares and pieces keep one palette in both themes */
-  background: oklch(0.2 0.04 170 / 0.35);
+  background: oklch(0.24 0.03 160);
+  /* theme-exempt: board squares and pieces keep one palette in both themes */
+  box-shadow: 0 0 0 2px oklch(0.98 0.01 95 / 0.92);
   border-radius: 50%;
   position: absolute;
 }
+/* The gold ring is edged in the dark ink: gold alone is 1.05:1 on the light green
+ * square, and the edge clears 3.5:1 on the red one, so the pair reads on both. */
 .cc-capture-target {
   position: absolute;
   inset: 2px;
   /* theme-exempt: board squares and pieces keep one palette in both themes */
-  border: 4px solid oklch(0.7 0.2 80 / 0.8);
+  border: 4px solid oklch(0.9 0.13 95);
+  /* theme-exempt: board squares and pieces keep one palette in both themes */
+  box-shadow: 0 0 0 2px oklch(0.24 0.03 160);
   border-radius: 50%;
 }
 /* A model's legal-move lookup (ChessBoard `lookup`): the looked-up piece's square,
@@ -704,16 +724,19 @@
     opacity: 0;
   }
 }
-/* A rejected attempt: a red ring on its squares (a dark-red line inside a light halo,
- * readable on light and dark squares; one value in both themes, like the lookup marks)
- * and a caption on an edge rank that holds none of them. */
+/* A rejected attempt: a deep-red ring on its squares, bracketed by the light halo
+ * (one value in both themes, like the lookup marks) and a caption on an edge rank
+ * that holds none of them. --cc-illegal-mark was the light theme's --destructive red,
+ * which is 1.02:1 on the board's red square and vanished there; the deep red clears
+ * 3.3:1 on it and 10.9:1 on the light green square, and the wider halo bands keep the
+ * light square's edge crisp without hiding the mark on the red one. */
 .cc-illegal-ring {
   position: absolute;
   inset: 0;
   box-shadow:
-    inset 0 0 0 2px var(--cc-illegal-halo),
-    inset 0 0 0 6px var(--cc-illegal-mark),
-    inset 0 0 0 8px var(--cc-illegal-halo);
+    inset 0 0 0 3px var(--cc-illegal-halo),
+    inset 0 0 0 7px var(--cc-illegal-mark),
+    inset 0 0 0 10px var(--cc-illegal-halo);
   pointer-events: none;
   z-index: 2;
 }
