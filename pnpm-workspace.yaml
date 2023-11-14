@@ -107,6 +107,12 @@ overrides:
   # GHSA-ghv9-86vm-4v8m (command injection on Windows when spawning batch
   # files). Scoped to the v7 line. Reached via prisma>@prisma/dev>foreground-child.
   cross-spawn@>=7.0.0 <7.1.0: ">=7.1.2 <8"
+  # Not a security fix: one @opentelemetry/api for the whole tree. react-doctor's
+  # Sentry/OTel chain (peer <1.10.0) otherwise resolves 1.9.1 at the root while
+  # @anthropic-ai/sdk pins 1.10.0, splitting vitest into two peer copies; the root
+  # test-io-guard setup file then imports a different vitest than the runner.
+  # `pnpm policy:checks` asserts the lockfile keeps a single vitest copy.
+  "@opentelemetry/api": 1.10.0
 blockExoticSubdeps: true
 dangerouslyAllowAllBuilds: false
 savePrefix: ""

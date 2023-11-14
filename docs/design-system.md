@@ -54,7 +54,7 @@ The arena is its own broadcast surface in plain CSS. Its lines step down at two 
 | Section bar (`.cc-section-bar`) | The heading is on the page text line. The pill ends on the trailing line. | Same | Same |
 | Decision-log timeline rows (`.cc-timeline button`) | The row box is on the panel's text line. The move number and text sit 8px inside it (`padding: 10px 8px`). | Same | Same |
 
-Arena focus: every control inside `.cc-public-shell` (and the CLI lab) shows one ring, 2px `--cc-accent-text` with a 2px offset (the global fallback is an opaque `outline-ring`, `--primary-ink`). Inside the bounded lists and the tab strip (`.cc-timeline`, `.cc-tabs`, the chat list) the offset is -2px, so their scrollers cannot clip it. Board squares keep their own amber ring.
+Arena focus: every control inside `.cc-public-shell` (and the CLI lab) shows one ring, 2px `--cc-accent-text` with a 2px offset (the global fallback is an opaque `outline-ring`, `--primary-ink`). Inside the bounded lists and the tab strip (`.cc-timeline`, `.cc-tabs`, the chat list) the offset is -2px, so their scrollers cannot clip it. Board squares keep their own ring (`.cc-square:focus-visible`): the same amber hue at a bronze depth, because the light amber it replaced was 1.61:1 on the light green square.
 
 At viewports wider than 1360px, the arena header (40px inside its 1440px row) and the page content (40px inside its 1360px column) do not share a leading line. At 1440px the content line is 73px from the viewport's left edge and the header's is 40px. The two maximum widths are a page-width decision, not a padding one.
 
