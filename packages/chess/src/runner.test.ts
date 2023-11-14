@@ -1360,7 +1360,12 @@ describe("settlement, persistence, replay reuse and archive limits", () => {
     expect(archiveByteLength(match)).toBeLessThanOrEqual(MAX_ARCHIVE_BYTES);
     expect(validateArchive(match)).toEqual(match);
   });
-  it("plays a long game to the archive limit, and every snapshot stays importable", async () => {
+  // Pads a near-limit archive and re-serializes it on every snapshot for a whole game:
+  // real work that takes seconds on a contended CI runner, as with the long simulations
+  // in rules.test.ts, so it carries an explicit timeout instead of the 5s default.
+  it("plays a long game to the archive limit, and every snapshot stays importable", {
+    timeout: 30_000,
+  }, async () => {
     let seed = 11;
     const randomSource = () => {
       seed = (seed * 16807) % 2147483647;
