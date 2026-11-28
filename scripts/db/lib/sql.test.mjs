@@ -199,6 +199,28 @@ describe("wrapper", () => {
 });
 
 describe("analyzeMigration", () => {
+  test("the app-function path migration is admitted on an existing database", () => {
+    const folder = "20261128115055_app_function_search_path";
+    const sql = readFileSync(
+      new URL(`../../../packages/db/prisma/migrations/${folder}/migration.sql`, import.meta.url),
+      "utf8",
+    );
+    assert.deepEqual(checkWrapper(sql), { ok: true });
+    const analysis = analyzeMigration(sql, { folder });
+    assert.equal(analysis.lexError, null);
+    assert.deepEqual(analysis.incompatible, []);
+    assert.deepEqual(analysis.destructive, []);
+    assert.deepEqual(
+      analysis.notAnalyzed.filter((item) => item.reviewed === null),
+      [],
+    );
+    assert.equal(
+      analysis.notAnalyzed.length,
+      2,
+      "both static ALTER FUNCTION statements are individually reviewed",
+    );
+  });
+
   test("Prisma's drop+add in one ALTER TABLE is a probable rename and incompatible with the running release", () => {
     const sql = 'ALTER TABLE "project" DROP COLUMN "notes",\nADD COLUMN     "description" TEXT;';
     const result = analyzeMigration(sql);

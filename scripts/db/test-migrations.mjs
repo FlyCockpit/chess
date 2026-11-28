@@ -611,6 +611,52 @@ async function main() {
       },
     );
 
+    await step("runtime: pin app function paths on an existing populated database", async () => {
+      const folder = "20261128115055_app_function_search_path";
+      const parked = mkdtempSync(path.join(tmpdir(), "app-function-path-migration-"));
+      const db = await freshDb("function_path_upgrade");
+      // Stage a real previous image by parking only this new migration in the
+      // disposable fixture checkout, then run the same guarded image runner.
+      renameSync(path.join(migrations, folder), path.join(parked, folder));
+      try {
+        const baseline = await runtime(db, { env: { BACKUP_ENABLED: "false" } });
+        assert.equal(baseline.code, 0, baseline.out);
+        await query(
+          db,
+          `
+          INSERT INTO "user" (id,name,email) VALUES ('path-owner','Fixture','path@example.test');
+          INSERT INTO "chess_match" (id,slug,"ownerId",title,"whiteName","blackName","rulesKey","contextMode","identityMode",archive)
+            VALUES ('path-game','path-game','path-owner','Fixture','White','Black','fixture','fresh','hidden','{}');
+        `,
+        );
+      } finally {
+        renameSync(path.join(parked, folder), path.join(migrations, folder));
+        rmSync(parked, { recursive: true, force: true });
+      }
+      const upgraded = await runtime(db, { env: { BACKUP_ENABLED: "false" } });
+      assert.equal(upgraded.code, 0, upgraded.out);
+      assert.equal((await query(db, `SELECT id FROM "user" WHERE id='path-owner'`)).rowCount, 1);
+      assert.equal(
+        (await query(db, `SELECT id FROM "chess_match" WHERE id='path-game'`)).rowCount,
+        1,
+      );
+      assert.equal(
+        (
+          await query(
+            db,
+            `SELECT FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
+        WHERE n.nspname='public' AND p.proname IN ('chess_official_enrollment_guard','chess_official_settle')
+        AND 'search_path=pg_catalog, public, pg_temp'=ANY(p.proconfig)`,
+          )
+        ).rowCount,
+        2,
+      );
+      await query(
+        db,
+        `SET search_path = ''; UPDATE public.chess_match SET status='stopped' WHERE id='path-game';`,
+      );
+    });
+
     await step(
       "fresh multi-migration history: BACKUP_ENABLED=true refuses on a failing hook (no fresh exemption); off never calls it",
       async () => {

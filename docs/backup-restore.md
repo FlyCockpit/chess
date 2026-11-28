@@ -78,6 +78,12 @@ S3 expiration is controlled by bucket lifecycle rules, never local pruning. A su
 
 ### Account-erasure suppression
 
+After the archive has streamed, the guarded restore resets a transaction-local
+search path to `pg_catalog`, the safely quoted target application schema, and
+`pg_temp` last before applying holds and erasure suppression. Application trigger
+functions also pin that path through a forward migration, so dump settings,
+caller paths and temporary tables cannot redirect their table lookups.
+
 Mount a separate persistent directory into every app and worker replica and the restore container. Set `ACCOUNT_DELETION_REGISTER_DIR` to its absolute path, for example `/account-deletions`. The directory must already exist, belong to the runtime user, and have mode `0700`; committed records have mode `0600`. Use a restricted shared filesystem when replicas run on different hosts. Do not put the register inside Postgres storage, a database dump, an ephemeral container layer, or any snapshot that will be rolled back with the database. The image does not create a disposable default. The Dokploy host helper forwards this setting and mounts the matching app volume read-only into backup, restore and drill commands. Backup/scheduler and migration containers also need this mount.
 
 The erasure flow fsyncs one idempotent **v2 chained record** before it can finish. Each sequence-numbered file contains a purpose-bound SHA-256 restoration identifier, request time, review expiry, previous digest and its own digest. No email, name, raw user ID, key or replay is stored. Atomic append and file/directory fsync keep concurrent deletions durable. Missing entries, modified entries, forks and invalid shapes refuse validation. This is a prerelease format replacement: unchained records are rejected, never silently converted.

@@ -114,9 +114,13 @@ function sql(db, sql) {
  * /app/scripts, an optional /backups volume, DATABASE_URL for the target.
  * @param {string} db
  * @param {string[]} command
- * @param {{ mount?: "rw" | "ro" | "none", register?: string }} [options]
+ * @param {{ mount?: "rw" | "ro" | "none", register?: string, schema?: string }} [options]
  */
-function tool(db, command, { mount = "rw", register = suppressionDirectory } = {}) {
+function tool(
+  db,
+  command,
+  { mount = "rw", register = suppressionDirectory, schema = "public" } = {},
+) {
   const volume =
     mount === "none" ? [] : ["-v", `${backups}:/backups${mount === "ro" ? ":ro" : ""}`];
   return docker(
@@ -135,7 +139,7 @@ function tool(db, command, { mount = "rw", register = suppressionDirectory } = {
       "-e",
       "ACCOUNT_DELETION_REGISTER_DIR=/account-deletions",
       "-e",
-      `DATABASE_URL=postgresql://postgres@${PG}:5432/${db}?schema=public`,
+      `DATABASE_URL=postgresql://postgres@${PG}:5432/${db}?schema=${encodeURIComponent(schema)}`,
       // For direct pg_dump/pg_restore calls in tests; the scripts derive their
       // own settings from DATABASE_URL.
       "-e",
@@ -190,9 +194,9 @@ function sealDump(file, beforeHead) {
 }
 
 /** Direct pg_dump fixtures follow the guarded before/dump/after protocol. */
-function dumpArchive(db, file) {
+function dumpArchive(db, file, schema = "public") {
   const before = trustedHead();
-  const result = tool(db, ["pg_dump", "-Fc", "-f", file]);
+  const result = tool(db, ["pg_dump", "-Fc", "-f", file], { schema });
   assert.equal(result.code, 0, result.out);
   sealDump(file, before);
   return result;
@@ -1129,6 +1133,167 @@ try {
         ),
         "official-sentinel|completed|board-result",
       );
+    },
+  );
+  await stepAsync(
+    "restore: real official triggers survive dump paths and erasure suppression",
+    async () => {
+      const migrations = resolve(SCRIPTS, "../packages/db/prisma/migrations");
+      const pinFolder = "20261128115055_app_function_search_path";
+      const pinSql = readFileSync(join(migrations, pinFolder, "migration.sql"), "utf8");
+      const ident = (name) => `"${name.replaceAll('"', '""')}"`;
+      // Punctuation must stay inside a single schema identifier, never become
+      // another search_path entry or an SQL statement. Test both dump generations.
+      for (const [index, schema] of ["public", `app, "tenant';--`].entries()) {
+        const q = ident(schema);
+        const src = `official_src_${index}`;
+        sql("postgres", `CREATE DATABASE ${src};`);
+        if (schema !== "public") sql(src, `CREATE SCHEMA ${q};`);
+        const inSchema = (text) => `SET search_path TO ${q};\n${text}`;
+        sql(
+          src,
+          inSchema(`
+        CREATE TABLE "_prisma_migrations" (id text PRIMARY KEY, checksum text NOT NULL,
+          finished_at timestamptz, migration_name text NOT NULL, logs text, rolled_back_at timestamptz,
+          started_at timestamptz NOT NULL DEFAULT now(), applied_steps_count integer NOT NULL DEFAULT 0);
+        INSERT INTO "_prisma_migrations" (id,checksum,finished_at,migration_name)
+          VALUES ('fixture','fixture',now(),'0_init');
+      `),
+        );
+        // First dump is the real schema BEFORE the pinning migration. This proves
+        // the runtime fix independently and preserves coverage for the held backup.
+        for (const folder of readdirSync(migrations).sort()) {
+          if (folder === "migration_lock.toml" || folder === pinFolder) continue;
+          sql(src, inSchema(readFileSync(join(migrations, folder, "migration.sql"), "utf8")));
+        }
+        sql(
+          src,
+          inSchema(`
+        INSERT INTO "user" (id,name,email) VALUES
+          ('erase-victim','Fixture','official@example.test'), ('keep-peer','Peer','peer@example.test');
+        INSERT INTO "session" (id,"userId",token,"expiresAt") VALUES
+          ('official-session','erase-victim','fixture-token',now()+interval '1 day'),
+          ('peer-session','keep-peer','peer-token',now()+interval '1 day');
+      `),
+        );
+        const seedGames = (ids) => `
+        INSERT INTO ${q}."chess_match" (id,slug,"ownerId",title,"whiteName","blackName",status,
+          "rulesKey","contextMode","identityMode","promptVersion","promptHash",archive)
+        SELECT id,id,CASE WHEN id='official-victim' THEN 'erase-victim' ELSE 'keep-peer' END,
+          'Fixture','White','Black','queued','fixture','fresh','hidden','fixture','hash',
+          '{"source":"hosted","config":{"prompt":{"version":"fixture","hash":"hash","promptApplied":true},
+          "rules":{"moveFormat":"uci"},"initialFen":"fixture-fen",
+          "white":{"model":"fixture-white","protocol":"openai-chat"},
+          "black":{"model":"fixture-black","protocol":"openai-chat"}},"events":[]}'::jsonb
+        FROM (VALUES ${ids.map((id) => `('${id}')`).join(",")}) AS fixtures(id);
+        INSERT INTO ${q}."chess_official_entry" (id,"matchId","promptVersion","promptHash","rulesKey",rules,
+          "initialFen","initialPositionHash","scopeKey","billingCohort","opponentType",
+          "whiteModel","whiteProtocol","blackModel","blackProtocol","moveFormat")
+        SELECT id,id,'fixture','hash','fixture','{"moveFormat":"uci"}'::jsonb,
+          'fixture-fen','position','scope','operator','model-v-model',
+          'fixture-white','openai-chat','fixture-black','openai-chat','uci'
+        FROM ${q}."chess_match" WHERE id IN (${ids.map((id) => `'${id}'`).join(",")});
+      `;
+        sql(src, inSchema(seedGames(["official-victim", "official-scored", "official-deleted"])));
+        for (const generation of ["legacy", "pinned"]) {
+          if (generation === "pinned") sql(src, inSchema(pinSql));
+          const dst = `official_dst_${index}_${generation}`;
+          sql("postgres", `CREATE DATABASE ${dst};`);
+          const archive = `/backups/official-${index}-${generation}.dump`;
+          dumpArchive(src, archive, schema);
+          const rawName = `official-unsealed-${index}-${generation}.dump`;
+          const rawPath = join(backups, rawName);
+          await unsealBackupArchive(join(backups, basename(archive)), rawPath);
+          const script = tool(src, ["pg_restore", "--file=-", `/backups/${rawName}`], {
+            schema,
+          });
+          assert.equal(script.code, 0, script.out);
+          assert.ok(script.out.includes("pg_catalog.set_config('search_path', '', false)"));
+          const result = tool(
+            dst,
+            [
+              "bash",
+              "/app/scripts/backup/restore.sh",
+              "restore",
+              archive,
+              "--expected-register-head",
+              trustedHead(),
+              "--confirm",
+              `RESTORE:${dst}`,
+            ],
+            { schema },
+          );
+          assert.equal(result.code, 0, result.out);
+          assert.equal(
+            sql(dst, `SELECT "deletionState" FROM ${q}."user" WHERE id='erase-victim'`),
+            "pending",
+          );
+          assert.equal(
+            sql(dst, `SELECT "deletionState" FROM ${q}."user" WHERE id='keep-peer'`),
+            "active",
+          );
+          assert.equal(sql(dst, `SELECT id FROM ${q}."session"`), "peer-session");
+          assert.equal(
+            sql(
+              dst,
+              `SELECT state || ':' || cause FROM ${q}."chess_official_entry" WHERE id='official-victim'`,
+            ),
+            "withdrawal:owner-delete",
+          );
+          assert.equal(
+            sql(
+              dst,
+              `SELECT count(*) FROM ${q}."_cockpit_chess_hold" WHERE reason='restore' AND until > now()+interval '6 days'`,
+            ),
+            "1",
+          );
+          // Upgrade the restored legacy dump with its data still present. Pinned
+          // dumps need no repair. Test functions from fresh backends in both cases.
+          if (generation === "legacy") sql(dst, inSchema(pinSql));
+          assert.equal(
+            sql(
+              dst,
+              inSchema(
+                readFileSync(resolve(migrations, "../fixtures", `${pinFolder}.check.sql`), "utf8"),
+              ),
+            ),
+            "",
+          );
+          sql(
+            dst,
+            `
+          SET search_path = '';
+          CREATE TEMP TABLE chess_match (id text);
+          CREATE TEMP TABLE chess_official_entry (id text);
+          ${seedGames(["official-enrolled"])}
+          UPDATE ${q}."chess_match" SET status='completed',result='1-0',ending='{"kind":"checkmate"}'::jsonb,
+            "terminalCause"='checkmate' WHERE id='official-scored';
+          DELETE FROM ${q}."chess_match" WHERE id='official-deleted';
+        `,
+          );
+          assert.equal(
+            sql(
+              dst,
+              `SELECT state || ':' || result FROM ${q}."chess_official_entry" WHERE id='official-scored'`,
+            ),
+            "scored:1-0",
+          );
+          assert.equal(
+            sql(
+              dst,
+              `SELECT state || ':' || cause || ':' || ("matchId" IS NULL)::text FROM ${q}."chess_official_entry" WHERE id='official-deleted'`,
+            ),
+            "withdrawal:owner-delete:true",
+          );
+          assert.equal(
+            sql(dst, `SELECT state FROM ${q}."chess_official_entry" WHERE id='official-enrolled'`),
+            "pending",
+          );
+          console.log(
+            `ok   - official restore: schema ${index}, ${generation} dump, suppression + hold + hardened enrollment/settlement/delete`,
+          );
+        }
+      }
     },
   );
   step("restore: suppression failure rolls archive and revocations back together", () => {

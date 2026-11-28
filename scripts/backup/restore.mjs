@@ -536,8 +536,9 @@ END IF; END $restore_hold$;
  * @param {boolean} replace
  * @param {{ psql: import("node:child_process").ChildProcess, exited: Promise<number> }} session
  * @param {string} holdSql written after the archive, before COMMIT
+ * @param {string} schema trusted app schema from the target DATABASE_URL
  */
-function applyArchive(archive, env, replace, session, holdSql) {
+function applyArchive(archive, env, replace, session, holdSql, schema) {
   return new Promise((resolvePromise) => {
     const psql = session.psql;
     const dump = spawn("pg_restore", ["--no-owner", "--no-privileges", "--file=-", archive], {
@@ -607,7 +608,13 @@ CREATE SCHEMA public;
         // From here on the server may commit at any moment: neither a psql
         // failure nor a signal may be reported as "rolled back" any more.
         commitSent = true;
-        psql.stdin.write(`${holdSql}COMMIT;\n\\echo ${marker}\n`);
+        // pg_restore deliberately empties search_path. Restore the trusted app
+        // path before hold/suppression SQL can fire archived trigger functions.
+        // Catalog first protects builtins; explicit pg_temp last prevents temp
+        // relations from shadowing app tables. %I quotes the schema as ONE name.
+        psql.stdin.write(
+          `SELECT pg_catalog.set_config('search_path', pg_catalog.format('pg_catalog, %I, pg_temp', ${sqlLiteral(schema)}::text), true);\n${holdSql}COMMIT;\n\\echo ${marker}\n`,
+        );
       }
       psql.stdin.end();
     });
@@ -1050,16 +1057,14 @@ async function main() {
       // The lock session itself runs the restore transaction: the locks are
       // never released between the checks and COMMIT.
       applyStarted = true;
+      const schema = prismaSchemaName(process.env.DATABASE_URL ?? "");
       const result = await applyArchive(
         source.path,
         env,
         target.occupied,
         lock.handOver(),
-        restoreHoldSql(prismaSchemaName(process.env.DATABASE_URL ?? "")) +
-          accountDeletionSuppressionSql(
-            suppressions,
-            prismaSchemaName(process.env.DATABASE_URL ?? ""),
-          ),
+        restoreHoldSql(schema) + accountDeletionSuppressionSql(suppressions, schema),
+        schema,
       );
       if (!result.ok) {
         const { outcome, reason } = await settleOutcome(result, env);

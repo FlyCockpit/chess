@@ -215,6 +215,7 @@ if (queryIndex !== -1) {
       process.exitCode = input.includes("BEGIN;") ? 3 : 0;
       return;
     }
+    fs.writeFileSync(process.env.RESTORE_FIXTURE_RECEIPT + ".sql", input);
     fs.writeFileSync(process.env.RESTORE_FIXTURE_RECEIPT, "commit observed");
     const xid = /SELECT '(cockpit-chess-restore-xid-[0-9a-f]+:)' \\|\\| pg_current_xact_id\\(\\);/.exec(input);
     if (xid) console.log(xid[1] + "777");

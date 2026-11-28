@@ -29,6 +29,42 @@ test("a committed restore exits 0 and reports completion", () => {
   assert.match(result.output, /external account-erasure suppression record\(s\) before COMMIT/);
 });
 
+test("restore resets the quoted target schema locally after the dump and before post-archive SQL", () => {
+  for (const schema of ["public", `app, "tenant';--`]) {
+    const f = fixture();
+    try {
+      const result = spawnSync(
+        process.execPath,
+        [
+          restore,
+          f.archive,
+          "--expected-register-head",
+          f.expectedHead,
+          "--confirm",
+          "RESTORE:restore_fixture",
+        ],
+        {
+          env: {
+            ...f.env("exit:0"),
+            DATABASE_URL: `postgresql://127.0.0.1/restore_fixture?schema=${encodeURIComponent(schema)}`,
+          },
+          encoding: "utf8",
+          timeout: 10000,
+        },
+      );
+      assert.equal(result.status, 0, result.stdout + result.stderr);
+      const sql = readFileSync(`${f.receipt}.sql`, "utf8");
+      const reset = `SELECT pg_catalog.set_config('search_path', pg_catalog.format('pg_catalog, %I, pg_temp', '${schema.replaceAll("'", "''")}'::text), true);`;
+      assert.ok(sql.indexOf("BEGIN;") < sql.indexOf("SELECT 1;"));
+      assert.ok(sql.indexOf("SELECT 1;") < sql.indexOf(reset));
+      assert.ok(sql.indexOf(reset) < sql.indexOf("DO $restore_hold$"));
+      assert.ok(sql.indexOf("DO $restore_hold$") < sql.indexOf("COMMIT;"));
+    } finally {
+      f.cleanup();
+    }
+  }
+});
+
 test("a missing suppression register refuses before the restore transaction", () => {
   const f = fixture();
   try {
