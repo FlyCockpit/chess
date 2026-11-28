@@ -53,20 +53,20 @@ INSERT INTO "apikey" ("id", "configId", "name", "start", "prefix", "key", "refer
   ('fx_apikey_1', 'default', 'Fixture key', 'fx_', 'fx', 'fx-hashed-key', 'fx_user_admin', NULL, NULL, NULL, true, true, 86400000, 1000, 0, NULL, NULL, NULL, NULL, NULL),
   ('fx_apikey_2', 'default', NULL, NULL, NULL, 'fx-hashed-key-2', 'fx_user_plain', 3600, 10, '2026-01-01 00:00:00', NULL, NULL, NULL, NULL, NULL, -1, NULL, '2000-01-01 00:00:00', '{"cli":["read"]}', '{}');
 
-INSERT INTO "chess_match" ("id", "slug", "ownerId", "title", "whiteName", "blackName", "status", "published", "official", "source", "rulesKey", "contextMode", "identityMode", "runToken", "heartbeatAt", "archive", "result", "whiteModel", "whiteProtocol", "blackModel", "blackProtocol", "whiteIllegal", "blackIllegal", "whiteCostMicros", "blackCostMicros", "moveFormat") VALUES
-  ('fx_match_draft', 'fixture-draft', 'fx_user_admin', '', 'White', 'black', 'draft', false, false, 'hosted', 'standard', 'full', 'named', NULL, NULL, '{"moves":[],"label":"Zoë 😀"}', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
-  ('fx_match_public', 'fixture-published', 'fx_user_plain', 'Fixture match', 'White', 'Black', 'complete', true, true, 'imported', 'standard', 'last', 'anonymous', 'fx-run', '2030-01-01 00:00:00', '{"moves":["e2e4"],"nested":{"text":"quotes and Unicode Å"}}', '1-0', '', 'openai', 'Fixture Model', 'anthropic', 0, 2147483647, 0, 9223372036854775807, 'strict');
+INSERT INTO "chess_match" ("id", "slug", "ownerId", "title", "whiteName", "blackName", "status", "published", "source", "rulesKey", "contextMode", "identityMode", "runToken", "heartbeatAt", "archive", "result", "whiteModel", "whiteProtocol", "blackModel", "blackProtocol", "whiteIllegal", "blackIllegal", "whiteCostMicros", "blackCostMicros", "moveFormat") VALUES
+  ('fx_match_draft', 'fixture-draft', 'fx_user_admin', '', 'White', 'black', 'draft', false, 'hosted', 'standard', 'full', 'named', NULL, NULL, '{"moves":[],"label":"Zoë 😀"}', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+  ('fx_match_public', 'fixture-published', 'fx_user_plain', 'Fixture match', 'White', 'Black', 'complete', true, 'imported', 'standard', 'last', 'anonymous', 'fx-run', '2030-01-01 00:00:00', '{"moves":["e2e4"],"nested":{"text":"quotes and Unicode Å"}}', '1-0', '', 'openai', 'Fixture Model', 'anthropic', 0, 2147483647, 0, 9223372036854775807, 'strict');
 
 -- Terminal summaries are stored explicitly on a fresh baseline: operator stop,
 -- interrupted snapshot, and a finished illegal forfeit.
-INSERT INTO "chess_match" ("id", "slug", "ownerId", "title", "whiteName", "blackName", "status", "published", "official", "source", "rulesKey", "contextMode", "identityMode", "archive", "result", "ending") VALUES
-  ('fx_ending_stopped', 'fixture-ending-stopped', 'fx_user_admin', 'Stopped', 'White', 'Black', 'stopped', false, false, 'hosted', 'standard', 'fresh', 'hidden', '{"status":"running","termination":"playing","result":"*"}', NULL, '{"kind":"cancelled"}'),
-  ('fx_ending_error', 'fixture-ending-error', 'fx_user_admin', 'Errored', 'White', 'Black', 'error', false, false, 'hosted', 'standard', 'fresh', 'hidden', '{"status":"running","termination":"playing","result":"*"}', NULL, '{"kind":"interrupted"}'),
-  ('fx_ending_forfeit', 'fixture-ending-forfeit', 'fx_user_admin', 'Simple Test', 'White', 'Black', 'completed', true, true, 'hosted', 'standard', 'fresh', 'hidden', '{"status":"completed","termination":"illegal-forfeit","result":"0-1","config":{"rules":{"maxAttempts":3}}}', '0-1', '{"kind":"illegal-forfeit","side":"w","illegal":3}');
+INSERT INTO "chess_match" ("id", "slug", "ownerId", "title", "whiteName", "blackName", "status", "published", "source", "rulesKey", "contextMode", "identityMode", "archive", "result", "ending") VALUES
+  ('fx_ending_stopped', 'fixture-ending-stopped', 'fx_user_admin', 'Stopped', 'White', 'Black', 'stopped', false, 'hosted', 'standard', 'fresh', 'hidden', '{"status":"running","termination":"playing","result":"*"}', NULL, '{"kind":"cancelled"}'),
+  ('fx_ending_error', 'fixture-ending-error', 'fx_user_admin', 'Errored', 'White', 'Black', 'error', false, 'hosted', 'standard', 'fresh', 'hidden', '{"status":"running","termination":"playing","result":"*"}', NULL, '{"kind":"interrupted"}'),
+  ('fx_ending_forfeit', 'fixture-ending-forfeit', 'fx_user_admin', 'Simple Test', 'White', 'Black', 'completed', true, 'hosted', 'standard', 'fresh', 'hidden', '{"status":"completed","termination":"illegal-forfeit","result":"0-1","config":{"rules":{"maxAttempts":3}}}', '0-1', '{"kind":"illegal-forfeit","side":"w","illegal":3}');
 
 -- The launch ruleset uses cockpit-v1; these migration fixtures exercise stored metadata only.
-INSERT INTO "chess_match" ("id", "slug", "ownerId", "title", "whiteName", "blackName", "status", "published", "official", "source", "rulesKey", "contextMode", "identityMode", "archive", "result", "rulesVersion") VALUES
-  ('fx_rules_v1', 'fixture-rules-v1', 'fx_user_admin', 'Rules v1', 'White', 'Black', 'draft', false, false, 'hosted', 'standard', 'fresh', 'hidden', '{"config":{"rules":{"version":"cockpit-v1"}}}', NULL, 'cockpit-v1');
+INSERT INTO "chess_match" ("id", "slug", "ownerId", "title", "whiteName", "blackName", "status", "published", "source", "rulesKey", "contextMode", "identityMode", "archive", "result", "rulesVersion") VALUES
+  ('fx_rules_v1', 'fixture-rules-v1', 'fx_user_admin', 'Rules v1', 'White', 'Black', 'draft', false, 'hosted', 'standard', 'fresh', 'hidden', '{"config":{"rules":{"version":"cockpit-v1"}}}', NULL, 'cockpit-v1');
 
 -- Exact expiry boundary: equal timestamps survive predicates using strict <.
 INSERT INTO "verification" ("id", "createdAt", "updatedAt", "identifier", "value", "expiresAt") VALUES

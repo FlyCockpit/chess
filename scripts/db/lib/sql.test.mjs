@@ -201,10 +201,17 @@ describe("wrapper", () => {
 describe("analyzeMigration", () => {
   test("the app-function path migration is admitted on an existing database", () => {
     const folder = "20261128115055_app_function_search_path";
-    const sql = readFileSync(
-      new URL(`../../../packages/db/prisma/migrations/${folder}/migration.sql`, import.meta.url),
-      "utf8",
-    );
+    const sql =
+      wrapTransactional(`-- All app-defined functions (two functions serving three official-ledger
+-- triggers) are pinned independently of callers and pg_restore's empty path.
+-- pg_temp must be explicit and last: PostgreSQL otherwise searches it first
+-- for relations, even before pg_catalog. No caller-controlled schemas are used.
+SELECT pg_catalog.set_config('search_path',
+  pg_catalog.format('pg_catalog, %I, pg_temp', pg_catalog.current_schema()), true);
+-- cockpit-chess:reviewed Pin the audited enrollment function to the trusted transaction-local path without changing its body or authority.
+ALTER FUNCTION chess_official_enrollment_guard() SET search_path FROM CURRENT;
+-- cockpit-chess:reviewed Pin the audited settlement function to the trusted transaction-local path without changing its body or authority.
+ALTER FUNCTION chess_official_settle() SET search_path FROM CURRENT;`);
     assert.deepEqual(checkWrapper(sql), { ok: true });
     const analysis = analyzeMigration(sql, { folder });
     assert.equal(analysis.lexError, null);
@@ -218,6 +225,24 @@ describe("analyzeMigration", () => {
       analysis.notAnalyzed.length,
       2,
       "both static ALTER FUNCTION statements are individually reviewed",
+    );
+  });
+
+  test("0_init passes transactional wrapper, template verification, and reviewed annotations", () => {
+    const sql = readFileSync(
+      new URL("../../../packages/db/prisma/migrations/0_init/migration.sql", import.meta.url),
+      "utf8",
+    );
+    assert.deepEqual(checkWrapper(sql), { ok: true });
+    const analysis = analyzeMigration(sql, { folder: "0_init" });
+    assert.equal(analysis.lexError, null);
+    assert.deepEqual(
+      analysis.notAnalyzed.filter((item) => item.reviewed === null),
+      [],
+    );
+    assert.equal(
+      analysis.templates.filter((template) => template.kind === "official-ledger").length,
+      1,
     );
   });
 
@@ -1543,15 +1568,18 @@ describe("fixed official ledger template", () => {
     );
   });
 
-  test("the committed migration contains the generated launch block exactly once", () => {
+  test("the committed baseline contains the generated launch block exactly once", () => {
     const directory = new URL("../../../packages/db/prisma/migrations/", import.meta.url);
-    const folders = readdirSync(directory).filter((name) =>
-      name.endsWith("_chess_official_entries"),
+    const folders = readdirSync(directory).filter(
+      (name) => name !== "migration_lock.toml" && !name.startsWith("."),
     );
-    assert.equal(folders.length, 1);
-    const sql = readFileSync(new URL(`${folders[0]}/migration.sql`, directory), "utf8");
+    assert.deepEqual(folders, ["0_init"]);
+    const sql = readFileSync(new URL("0_init/migration.sql", directory), "utf8");
     assert.equal(sql.split(block).length, 2);
-    assert.deepEqual(analyzeMigration(sql).notAnalyzed, []);
+    assert.deepEqual(
+      analyzeMigration(sql).notAnalyzed.filter((item) => item.reviewed === null),
+      [],
+    );
   });
 
   test("refuses changed names, body, whitespace, omitted statements and injected SQL", () => {

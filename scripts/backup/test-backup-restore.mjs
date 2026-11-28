@@ -1139,8 +1139,27 @@ try {
     "restore: real official triggers survive dump paths and erasure suppression",
     async () => {
       const migrations = resolve(SCRIPTS, "../packages/db/prisma/migrations");
-      const pinFolder = "20261128115055_app_function_search_path";
-      const pinSql = readFileSync(join(migrations, pinFolder, "migration.sql"), "utf8");
+      const pinSql = `
+        BEGIN;
+        SELECT pg_catalog.set_config('search_path',
+          pg_catalog.format('pg_catalog, %I, pg_temp', pg_catalog.current_schema()), true);
+        ALTER FUNCTION chess_official_enrollment_guard() SET search_path FROM CURRENT;
+        ALTER FUNCTION chess_official_settle() SET search_path FROM CURRENT;
+        COMMIT;
+      `;
+      const unpinSql = `
+        ALTER FUNCTION chess_official_enrollment_guard() RESET search_path;
+        ALTER FUNCTION chess_official_settle() RESET search_path;
+      `;
+      const pinCheckSql = `
+        SELECT p.proname AS unpinned_app_function
+        FROM pg_catalog.pg_proc p
+        JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+        WHERE n.nspname = pg_catalog.current_schema() AND p.prokind IN ('f','p')
+          AND NOT EXISTS (SELECT FROM pg_catalog.pg_depend d
+            WHERE d.classid = 'pg_catalog.pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e')
+          AND NOT coalesce(pg_catalog.format('search_path=pg_catalog, %I, pg_temp', n.nspname) = ANY(p.proconfig), false);
+      `;
       const ident = (name) => `"${name.replaceAll('"', '""')}"`;
       // Punctuation must stay inside a single schema identifier, never become
       // another search_path entry or an SQL statement. Test both dump generations.
@@ -1160,12 +1179,14 @@ try {
           VALUES ('fixture','fixture',now(),'0_init');
       `),
         );
-        // First dump is the real schema BEFORE the pinning migration. This proves
-        // the runtime fix independently and preserves coverage for the held backup.
+        // First dump simulates a pre-pinning legacy backup before applying the
+        // search_path pin. This proves the runtime fix independently and preserves
+        // coverage for held backups.
         for (const folder of readdirSync(migrations).sort()) {
-          if (folder === "migration_lock.toml" || folder === pinFolder) continue;
+          if (folder === "migration_lock.toml") continue;
           sql(src, inSchema(readFileSync(join(migrations, folder, "migration.sql"), "utf8")));
         }
+        sql(src, inSchema(unpinSql));
         sql(
           src,
           inSchema(`
@@ -1250,15 +1271,7 @@ try {
           // Upgrade the restored legacy dump with its data still present. Pinned
           // dumps need no repair. Test functions from fresh backends in both cases.
           if (generation === "legacy") sql(dst, inSchema(pinSql));
-          assert.equal(
-            sql(
-              dst,
-              inSchema(
-                readFileSync(resolve(migrations, "../fixtures", `${pinFolder}.check.sql`), "utf8"),
-              ),
-            ),
-            "",
-          );
+          assert.equal(sql(dst, inSchema(pinCheckSql)), "");
           sql(
             dst,
             `

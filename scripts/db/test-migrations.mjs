@@ -558,7 +558,7 @@ async function main() {
 
   try {
     await step(
-      "current Chess baseline and fixtures cover exactly ten tables and a live trigger catalog",
+      "current Chess baseline and fixtures cover exactly eighteen tables and a live trigger catalog",
       async () => {
         const url = await freshDb("baseline");
         const client = new pg.Client({ connectionString: url });
@@ -578,7 +578,8 @@ async function main() {
             readFileSync(path.join(ROOT, "packages/db/prisma/fixtures/0_init.check.sql"), "utf8"),
           );
           for (const result of Array.isArray(checks) ? checks : [checks])
-            assert.equal(result.rowCount, 0, JSON.stringify(result.rows));
+            if (result.command === "SELECT")
+              assert.equal(result.rowCount, 0, JSON.stringify(result.rows));
           const tables = (
             await client.query(
               "SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename",
@@ -588,9 +589,17 @@ async function main() {
             "account",
             "apikey",
             "app_setting",
+            "chess_creation",
             "chess_match",
+            "chess_moderation_action",
+            "chess_official_entry",
+            "chess_replay_report",
             "device_code",
             "openrouter_connection",
+            "runner_claim",
+            "runner_command",
+            "runner_event",
+            "runner_machine",
             "session",
             "two_factor",
             "user",
@@ -612,29 +621,37 @@ async function main() {
     );
 
     await step("runtime: pin app function paths on an existing populated database", async () => {
-      const folder = "20261128115055_app_function_search_path";
-      const parked = mkdtempSync(path.join(tmpdir(), "app-function-path-migration-"));
+      const folder = "20991128115055_app_function_search_path";
       const db = await freshDb("function_path_upgrade");
-      // Stage a real previous image by parking only this new migration in the
-      // disposable fixture checkout, then run the same guarded image runner.
-      renameSync(path.join(migrations, folder), path.join(parked, folder));
+      const baseline = await runtime(db, { env: { BACKUP_ENABLED: "false" } });
+      assert.equal(baseline.code, 0, baseline.out);
+      await query(
+        db,
+        `
+        ALTER FUNCTION chess_official_enrollment_guard() RESET search_path;
+        ALTER FUNCTION chess_official_settle() RESET search_path;
+        INSERT INTO "user" (id,name,email) VALUES ('path-owner','Fixture','path@example.test');
+        INSERT INTO "chess_match" (id,slug,"ownerId",title,"whiteName","blackName","rulesKey","contextMode","identityMode",archive)
+          VALUES ('path-game','path-game','path-owner','Fixture','White','Black','fixture','fresh','hidden','{}');
+      `,
+      );
+      newMigration(
+        folder,
+        wrapTransactional(`
+SELECT pg_catalog.set_config('search_path',
+  pg_catalog.format('pg_catalog, %I, pg_temp', pg_catalog.current_schema()), true);
+-- cockpit-chess:reviewed Pin the audited enrollment function to the trusted transaction-local path without changing its body or authority.
+ALTER FUNCTION chess_official_enrollment_guard() SET search_path FROM CURRENT;
+-- cockpit-chess:reviewed Pin the audited settlement function to the trusted transaction-local path without changing its body or authority.
+ALTER FUNCTION chess_official_settle() SET search_path FROM CURRENT;
+`),
+      );
       try {
-        const baseline = await runtime(db, { env: { BACKUP_ENABLED: "false" } });
-        assert.equal(baseline.code, 0, baseline.out);
-        await query(
-          db,
-          `
-          INSERT INTO "user" (id,name,email) VALUES ('path-owner','Fixture','path@example.test');
-          INSERT INTO "chess_match" (id,slug,"ownerId",title,"whiteName","blackName","rulesKey","contextMode","identityMode",archive)
-            VALUES ('path-game','path-game','path-owner','Fixture','White','Black','fixture','fresh','hidden','{}');
-        `,
-        );
+        const upgraded = await runtime(db, { env: { BACKUP_ENABLED: "false" } });
+        assert.equal(upgraded.code, 0, upgraded.out);
       } finally {
-        renameSync(path.join(parked, folder), path.join(migrations, folder));
-        rmSync(parked, { recursive: true, force: true });
+        rmSync(path.join(migrations, folder), { recursive: true, force: true });
       }
-      const upgraded = await runtime(db, { env: { BACKUP_ENABLED: "false" } });
-      assert.equal(upgraded.code, 0, upgraded.out);
       assert.equal((await query(db, `SELECT id FROM "user" WHERE id='path-owner'`)).rowCount, 1);
       assert.equal(
         (await query(db, `SELECT id FROM "chess_match" WHERE id='path-game'`)).rowCount,
