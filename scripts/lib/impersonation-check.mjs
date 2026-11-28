@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
+import { setTimeout as delay } from "node:timers/promises";
 
 export async function impersonationCheck() {
   assert.equal(process.env.RUNTIME_OPERATIONS_CHILD, "owned-disposable-services");
@@ -21,7 +22,7 @@ export async function impersonationCheck() {
     ]);
   const app = new Hono();
   app.use("/api/auth/admin/*", gate.betterAuthAdminGate);
-  app.on(["GET", "POST"], "/api/auth/*", (c) => {
+  app.all("/api/auth/*", (c) => {
     const headers = new Headers(c.req.raw.headers);
     headers.delete("authorization");
     const request = new Request(c.req.raw, { headers });
@@ -49,16 +50,16 @@ export async function impersonationCheck() {
       },
     });
   };
-  const request = (path, jar, body = {}, extraHeaders = {}) =>
+  const request = (path, jar, body = {}, extraHeaders = {}, method = "POST") =>
     app.request(`${origin}/api/auth${path}`, {
-      method: "POST",
+      method,
       headers: {
         "content-type": "application/json",
         origin,
         cookie: [...jar].map(([key, value]) => `${key}=${value}`).join("; "),
         ...extraHeaders,
       },
-      body: JSON.stringify(body),
+      ...(method === "GET" || method === "HEAD" ? {} : { body: JSON.stringify(body) }),
     });
   const apply = (jar, response) => {
     for (const cookie of response.headers.getSetCookie()) {
@@ -74,17 +75,19 @@ export async function impersonationCheck() {
     auth.api.getSession({
       headers: new Headers({ cookie: [...jar].map(([k, v]) => `${k}=${v}`).join("; ") }),
     });
+  const signIn = async (actor) => {
+    const jar = new Map();
+    const response = await request("/sign-in/email", jar, { email: actor.email, password });
+    assert.equal(response.status, 200);
+    apply(jar, response);
+    await prisma.user.update({ where: { id: actor.id }, data: { twoFactorEnabled: true } });
+    return { jar, session: await session(jar) };
+  };
   const begin = async (existing) => {
     const actor = existing?.actor ?? (await fixture("admin"));
     const target = existing?.target ?? (await fixture());
-    const jar = new Map();
-    // Genuine primary sign-in during the existing enrollment grace. Enroll the
-    // fixture before management access; no policy defaults or hooks are changed.
-    const signin = await request("/sign-in/email", jar, { email: actor.email, password });
-    assert.equal(signin.status, 200);
-    apply(jar, signin);
-    await prisma.user.update({ where: { id: actor.id }, data: { twoFactorEnabled: true } });
-    const original = await session(jar);
+    // Genuine primary sign-in during the existing enrollment grace.
+    const { jar, session: original } = await signIn(actor);
     assert.equal(original.user.role, "admin");
     assert.ok(original.session.authenticatedAt);
     const response = await request("/admin/impersonate-user", jar, { userId: target.id });
@@ -97,6 +100,219 @@ export async function impersonationCheck() {
     return { actor, target, original, impersonated, jar };
   };
   try {
+    const manager = await fixture("admin");
+    const managerSignIn = await signIn(manager);
+    const managerClient = createRouterClient(api.usersRouter, {
+      context: { session: managerSignIn.session },
+    });
+    const victim = await fixture();
+    await prisma.user.update({ where: { id: victim.id }, data: { banned: true } });
+    const before = await prisma.user.findUniqueOrThrow({ where: { id: victim.id } });
+    const blockedPaths = [
+      "update-user",
+      "unban-user",
+      "set-user-password",
+      "create-user",
+      "revoke-user-session",
+      "revoke-user-sessions",
+      "remove-user",
+      "set-role",
+      "ban-user",
+      "list-users",
+      "get-user",
+      "list-user-sessions",
+      "unknown",
+    ];
+    const refuse = async (path, body, method = "POST") => {
+      const response = await request(path, managerSignIn.jar, body, {}, method);
+      assert.equal(response.status, 403, `${method} ${path} must be refused`);
+      if (method !== "HEAD") {
+        assert.equal((await response.json()).error, "USE_ORPC_USER_MANAGEMENT");
+      }
+      assert.deepEqual(await prisma.user.findUniqueOrThrow({ where: { id: victim.id } }), before);
+    };
+    for (const path of blockedPaths) {
+      await refuse(`/admin/${path}`, { userId: victim.id, data: { name: "changed" } });
+    }
+    for (const [key, value] of Object.entries({
+      createdAt: "2099-01-01T00:00:00.000Z",
+      twoFactorEnabled: true,
+      banReason: "changed",
+      name: "changed",
+      locale: "fr",
+      unknown: "changed",
+    })) {
+      await refuse("/admin/update-user", { userId: victim.id, data: { [key]: value } });
+    }
+    for (const path of [
+      "/admin/impersonate-user/",
+      "/admin/Impersonate-user",
+      "/admin//impersonate-user",
+      "/admin/stop-impersonating/",
+      "/admin/Stop-impersonating",
+      "/admin//stop-impersonating",
+      "/admin/%69mpersonate-user",
+      "/admin/%73top-impersonating",
+    ])
+      await refuse(path, { userId: victim.id });
+    for (const method of ["GET", "HEAD", "PUT", "PATCH", "DELETE", "OPTIONS"]) {
+      await refuse("/admin/impersonate-user", { userId: victim.id }, method);
+      await refuse("/admin/stop-impersonating", {}, method);
+    }
+
+    for (const action of ["archive", "remove", "setRole"]) {
+      const flow = await begin();
+      const unrelated = await begin();
+      assert.ok(await session(unrelated.jar));
+      if (action === "setRole") {
+        await managerClient.setRole({ userId: flow.actor.id, role: "user" });
+      } else {
+        await managerClient[action]({ userId: flow.actor.id });
+      }
+      assert.equal(
+        await prisma.session.count({ where: { impersonatedBy: flow.actor.id } }),
+        0,
+        action,
+      );
+      assert.equal(await session(flow.jar), null, `${action} revokes the impersonation cookie`);
+      assert.ok(await session(unrelated.jar), `${action} preserves unrelated sessions`);
+      assert.ok(
+        await prisma.session.findUnique({ where: { id: unrelated.impersonated.session.id } }),
+      );
+      assert.ok(await session(managerSignIn.jar), `${action} preserves the managing admin`);
+    }
+    // Pause after Better Auth has authorized the actor but before its adapter
+    // inserts the impersonation session. Demotion must fence that late write.
+    const raceActor = await fixture("admin");
+    const raceTarget = await fixture();
+    const raceSignIn = await signIn(raceActor);
+    const adapter = (await auth.$context).internalAdapter;
+    const originalCreateSession = adapter.createSession;
+    let signalPaused;
+    const paused = new Promise((resolve) => {
+      signalPaused = resolve;
+    });
+    let releaseInsertion;
+    const insertionReleased = new Promise((resolve) => {
+      releaseInsertion = resolve;
+    });
+    let pending;
+    try {
+      adapter.createSession = async function (...args) {
+        if (args[2]?.impersonatedBy === raceActor.id) {
+          signalPaused();
+          await insertionReleased;
+        }
+        return originalCreateSession.apply(this, args);
+      };
+      pending = request("/admin/impersonate-user", raceSignIn.jar, { userId: raceTarget.id });
+      await Promise.race([
+        paused,
+        pending.then(() => {
+          throw new Error("impersonation ended before session insertion");
+        }),
+      ]);
+      await managerClient.setRole({ userId: raceActor.id, role: "user" });
+      releaseInsertion();
+      const response = await pending;
+      assert.ok([401, 403].includes(response.status), "demotion refuses the late impersonation");
+      assert.equal(response.headers.getSetCookie().length, 0);
+      assert.equal(await prisma.session.count({ where: { impersonatedBy: raceActor.id } }), 0);
+    } finally {
+      releaseInsertion();
+      adapter.createSession = originalCreateSession;
+      if (pending) await pending;
+    }
+    // The inverse ordering matters too: an insertion holding the credential
+    // lock must commit before demotion starts its serializable snapshot.
+    const insertionActor = await fixture("admin");
+    const insertionTarget = await fixture();
+    const insertionSignIn = await signIn(insertionActor);
+    const [{ createCredentialSetupAdapter }, { loadPg }] = await Promise.all([
+      import("../../packages/auth/src/credential-setup-adapter.ts"),
+      import("../db/lib/prisma.mjs"),
+    ]);
+    const pg = loadPg();
+    const observer = new pg.Client({ connectionString: process.env.DATABASE_URL });
+    await observer.connect();
+    let signalInsert;
+    const insertPaused = new Promise((resolve) => {
+      signalInsert = resolve;
+    });
+    let releaseInsert;
+    const insertReleased = new Promise((resolve) => {
+      releaseInsert = resolve;
+    });
+    const delayedDatabase = prisma.$extends({
+      query: {
+        session: {
+          async create({ args, query }) {
+            signalInsert();
+            await insertReleased;
+            return query(args);
+          },
+        },
+      },
+    });
+    const insertionAdapter = createCredentialSetupAdapter(delayedDatabase)({});
+    let insertion;
+    let demotion;
+    try {
+      const baseline = await observer.query(
+        "SELECT count(*)::int n FROM pg_stat_activity WHERE datname = current_database() AND wait_event = 'advisory'",
+      );
+      insertion = insertionAdapter.create({
+        model: "session",
+        data: fence.bindImpersonationSession(
+          {
+            userId: insertionTarget.id,
+            impersonatedBy: insertionActor.id,
+            token: randomUUID(),
+            origin: "sign-in",
+            expiresAt: new Date(Date.now() + 600_000),
+          },
+          {
+            path: "/admin/impersonate-user",
+            context: { session: { session: insertionSignIn.session.session } },
+          },
+        ),
+      });
+      await Promise.race([
+        insertPaused,
+        insertion.then(() => {
+          throw new Error("Expected paused session insertion");
+        }),
+        delay(5000).then(() => {
+          throw new Error("Timed out waiting for session insertion");
+        }),
+      ]);
+      demotion = managerClient.setRole({ userId: insertionActor.id, role: "user" });
+      // Attach handlers immediately so failures while observing do not become
+      // unhandled rejections; await the original operation after releasing.
+      demotion.catch(() => {});
+      const deadline = Date.now() + 5000;
+      let waiting = false;
+      while (Date.now() < deadline) {
+        const result = await observer.query(
+          "SELECT count(*)::int n FROM pg_stat_activity WHERE datname = current_database() AND wait_event = 'advisory'",
+        );
+        if (result.rows[0].n > baseline.rows[0].n) {
+          waiting = true;
+          break;
+        }
+        await delay(10);
+      }
+      assert.ok(waiting, "demotion waits for the insertion credential lock");
+      releaseInsert();
+      await insertion;
+      await demotion;
+      assert.equal(await prisma.session.count({ where: { impersonatedBy: insertionActor.id } }), 0);
+      assert.ok(await session(insertionSignIn.jar), "demotion preserves the primary session");
+    } finally {
+      releaseInsert();
+      await Promise.allSettled([insertion, demotion].filter(Boolean));
+      await observer.end();
+    }
     for (const state of ["active", "banned", "deletion-pending"]) {
       const flow = await begin();
       assert.equal((await request("/admin/list-users", flow.jar)).status, 403);
@@ -262,7 +478,7 @@ export async function impersonationCheck() {
       assert.ok(await prisma.session.findUnique({ where: { id: live.impersonated.session.id } }));
     }
     console.log(
-      "impersonation: real Better Auth restore, admin denial, target lifecycle, actor revocation/policy, cookie binding and CSRF passed.",
+      "impersonation: real Better Auth gate refusals, session revocation, both demotion races, restoration, actor policy, cookie binding and CSRF passed.",
     );
   } finally {
     await prisma.user.deleteMany({ where: { id: { in: users } } });

@@ -46,6 +46,7 @@ export async function operatorFundingCheck() {
       )
     ),
   ]);
+  const { tryAcquireSlots, releaseSlots } = await import("../../packages/auth/src/lock-slots.ts");
   const pg = loadPg();
   const observer = new pg.Client({ connectionString: process.env.DATABASE_URL });
   await observer.connect();
@@ -244,12 +245,17 @@ export async function operatorFundingCheck() {
           await waitForBoundary(requestReady.promise);
           if (scenario === "request-first") {
             mutation = caught(admin.client.setRole({ userId: owner.user.id, role: "user" }));
-            await bounded("demotion UPDATE blocked by actual operator HTTP admission", async () => {
-              const { rows } = await observer.query(
-                "SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%UPDATE%user%' AND cardinality(pg_blocking_pids(pid)) > 0",
-              );
-              return rows.length > 0;
-            });
+            await bounded(
+              "demotion reservation blocked by actual operator HTTP admission",
+              async () => {
+                // Pool3 has two lock slots. HTTP admission holds one; demotion
+                // needs two before checkout. A queued two-slot reservation makes
+                // even the spare one-slot probe wait behind it (FIFO fairness).
+                const acquired = tryAcquireSlots();
+                if (acquired) releaseSlots();
+                return !acquired;
+              },
+            );
             assert.equal(
               (await prisma.user.findUniqueOrThrow({ where: { id: owner.user.id } })).role,
               "admin",
@@ -307,8 +313,9 @@ export async function operatorFundingCheck() {
     }
 
     // Reciprocal role/deletion requests must not add a credential-lock cycle.
-    // Both seam holders pin pool connections; deletion reserves both lock slots
-    // in memory, while role UPDATE can use the third connection and wait on SHARE.
+    // Both seam holders pin the two lock slots. Role and deletion both reserve
+    // two slots before checkout, so neither may acquire a database connection
+    // or mutate authority until the admitted HTTP calls release their slots.
     const first = await person();
     const second = await person();
     const admitted = [deferred(), deferred()];
@@ -325,18 +332,33 @@ export async function operatorFundingCheck() {
       ),
     );
     let changes;
+    let changesSettled = false;
     try {
       await Promise.all(admitted.map((item) => item.promise));
       changes = Promise.all([
         caught(first.client.setRole({ userId: second.user.id, role: "user" })),
         caught(second.client.remove({ userId: first.user.id })),
       ]);
-      await bounded("reciprocal role write waits on operator SHARE", async () => {
-        const { rows } = await observer.query(
-          "SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%UPDATE%user%' AND cardinality(pg_blocking_pids(pid)) > 0",
-        );
-        return rows.length > 0;
+      changes.then(() => {
+        changesSettled = true;
       });
+      const heldOwners = await prisma.user.findMany({
+        where: { id: { in: [first.user.id, second.user.id] } },
+        select: { role: true },
+        take: 2,
+      });
+      assert.deepEqual(
+        heldOwners.map((owner) => owner.role),
+        ["admin", "admin"],
+      );
+      assert.equal(
+        changesSettled,
+        false,
+        "reciprocal mutations remain pending behind HTTP admission",
+      );
+      const acquired = tryAcquireSlots();
+      if (acquired) releaseSlots();
+      assert.equal(acquired, false, "the two admitted HTTP calls retain the complete lock budget");
       release.resolve();
       await Promise.all(dispatches);
       const results = await changes;

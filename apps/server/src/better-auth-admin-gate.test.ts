@@ -58,7 +58,7 @@ describe("betterAuthAdminGate", () => {
 
   it("rejects unauthenticated callers with 401", async () => {
     getSession.mockResolvedValue(null);
-    const res = await app.request("/api/auth/admin/list-users", { method: "POST" });
+    const res = await app.request("/api/auth/admin/impersonate-user", { method: "POST" });
     expect(res.status).toBe(401);
     expect(await res.json()).toEqual({
       error: "unauthorized",
@@ -82,7 +82,7 @@ describe("betterAuthAdminGate", () => {
     getSession.mockResolvedValue({
       user: { id: "a1", role: "admin", emailVerified: false, twoFactorEnabled: true },
     });
-    const res = await app.request("/api/auth/admin/list-users", { method: "POST" });
+    const res = await app.request("/api/auth/admin/impersonate-user", { method: "POST" });
     expect(res.status).toBe(403);
     expect(downstream).not.toHaveBeenCalled();
   });
@@ -92,7 +92,7 @@ describe("betterAuthAdminGate", () => {
       user: { id: "a1", role: "admin", emailVerified: true, twoFactorEnabled: false },
     });
     db.appSetting.findMany.mockResolvedValue([{ key: "force2faInternalUsers", value: "true" }]);
-    const res = await app.request("/api/auth/admin/set-user-password", { method: "POST" });
+    const res = await app.request("/api/auth/admin/impersonate-user", { method: "POST" });
     expect(res.status).toBe(403);
     expect(await res.json()).toEqual({
       error: "access_denied",
@@ -113,7 +113,7 @@ describe("betterAuthAdminGate", () => {
         createdAt: new Date("2025-01-01"),
       },
     });
-    const res = await app.request("/api/auth/admin/list-users", { method: "POST" });
+    const res = await app.request("/api/auth/admin/impersonate-user", { method: "POST" });
     expect(res.status).toBe(403);
     expect(await res.json()).toEqual({
       error: "access_denied",
@@ -161,49 +161,77 @@ describe("betterAuthAdminGate", () => {
     expect(downstream).toHaveBeenCalledTimes(1);
   });
   it.each([
-    ["set-role", { userId: "target", role: "user" }, "users.setRole"],
-    ["set-role/", { userId: "target", role: "admin" }, "users.setRole"],
-    ["update-user", { userId: "target", data: { role: "user" } }, "users.setRole"],
-    ["update-user/", { userId: "target", data: { role: ["admin"] } }, "users.setRole"],
-    ["update-user", { userId: "target", data: { banned: true } }, "users.archive"],
-    ["update-user", { userId: "target", data: { emailVerified: false } }, "users"],
-    ["ban-user", { userId: "target" }, "users.archive"],
-    ["ban-user/", { userId: "target" }, "users.archive"],
-    ["remove-user", { userId: "target" }, "users.remove"],
-    ["remove-user/", { userId: "target" }, "users.remove"],
-  ])("blocks parallel writes through %s (%j)", async (path, body, procedure) => {
+    "set-role",
+    "ban-user",
+    "unban-user",
+    "remove-user",
+    "update-user",
+    "create-user",
+    "set-user-password",
+    "revoke-user-session",
+    "revoke-user-sessions",
+    "list-users",
+    "get-user",
+    "list-user-sessions",
+    "future-endpoint",
+    "%69mpersonate-user",
+    "%73top-impersonating",
+    "impersonate-user/",
+    "Impersonate-user",
+    "/impersonate-user",
+    "stop-impersonating/",
+    "Stop-impersonating",
+    "/stop-impersonating",
+  ])("blocks non-allowlisted path %s", async (path) => {
     getSession.mockResolvedValue({
       user: { id: "a1", role: "admin", emailVerified: true, twoFactorEnabled: true },
     });
-    const res = await app.request(`/api/auth/admin/${path}`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
-    });
+    const res = await app.request(`/api/auth/admin/${path}`, { method: "POST" });
     expect(res.status).toBe(403);
-    expect(await res.json()).toMatchObject({
-      error: "USE_ORPC_USER_MANAGEMENT",
-      error_description: expect.stringContaining(procedure),
-    });
+    expect(await res.json()).toMatchObject({ error: "USE_ORPC_USER_MANAGEMENT" });
     expect(downstream).not.toHaveBeenCalled();
   });
 
-  it("forwards ordinary update-user bodies intact", async () => {
+  it.each([
+    "createdAt",
+    "updatedAt",
+    "twoFactorEnabled",
+    "banReason",
+    "name",
+    "unknownKey",
+    "id",
+    "email",
+    "emailVerified",
+    "role",
+    "banned",
+    "banExpires",
+  ])("refuses every update-user field, including %s", async (field) => {
     getSession.mockResolvedValue({
       user: { id: "a1", role: "admin", emailVerified: true, twoFactorEnabled: true },
     });
-    const body = { userId: "target", data: { name: "New name" } };
-    app = new Hono();
-    app.use("/api/auth/admin/*", betterAuthAdminGate);
-    app.post("/api/auth/admin/update-user", async (c) => c.json(await c.req.json()));
-    const res = await app.request("/api/auth/admin/update-user", {
+    const response = await app.request("/api/auth/admin/update-user", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
+      body: JSON.stringify({ userId: "target", data: { [field]: "untrusted" } }),
     });
-    expect(res.status).toBe(200);
-    expect(await res.json()).toEqual(body);
+    expect(response.status).toBe(403);
+    expect(await response.json()).toMatchObject({ error: "USE_ORPC_USER_MANAGEMENT" });
+    expect(downstream).not.toHaveBeenCalled();
   });
+
+  it.each(["GET", "HEAD", "PUT", "PATCH", "DELETE", "OPTIONS"])(
+    "refuses %s even on an allowlisted path",
+    async (method) => {
+      getSession.mockResolvedValue({
+        user: { id: "a1", role: "admin", emailVerified: true, twoFactorEnabled: true },
+      });
+      for (const path of ["impersonate-user", "stop-impersonating"]) {
+        const response = await app.request(`/api/auth/admin/${path}`, { method });
+        expect(response.status).toBe(403);
+      }
+      expect(downstream).not.toHaveBeenCalled();
+    },
+  );
 
   describe("return from impersonation", () => {
     const actor = () => ({
@@ -281,7 +309,7 @@ describe("betterAuthAdminGate", () => {
       ["POST", "stop-impersonating/"],
       ["GET", "stop-impersonating"],
       ["POST", "stop-impersonating-extra"],
-    ])("keeps %s %s on the active-user gate", async (method, path) => {
+    ])("refuses %s %s without the restoration exception", async (method, path) => {
       getSession.mockResolvedValueOnce(target());
       const response = await app.request(`/api/auth/admin/${path}`, { method });
       expect(response.status).toBe(403);

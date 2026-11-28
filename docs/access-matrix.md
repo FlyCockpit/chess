@@ -47,10 +47,10 @@ registered access levels; handler tests verify ownership and custom role rules.
 | Spend the first-admin setup link | implemented | write | write | write | `setup.claimFirstAdmin` | The link token is the credential; 404 unless `SETUP_KEY` is set; refused once any admin exists; per-IP budget and secret-free audit line |
 | See that `SETUP_KEY` is still set | implemented | none | none | read | `settings.setupKeyStatus` | Hidden (404) from non-admins; drives the "Remove SETUP_KEY" banner |
 | Resend an unfinished invite | implemented | none | none | full | `users.resendInvite` | Hidden (404) from non-admins; mints a fresh one-time set-password link and kills the earlier one; refused (409) unless the user is a pending invite (unverified, only a password account, never signed in), and for archived users, re-checked under a per-user lock a finishing password reset also takes; fail-closed budgets per admin (`rl:users-invite-mail`, shared with invite) and per invitee (`rl:users-resend-invite`) |
-| Change a user's role | implemented | none | none | full | `users.setRole` | Named confirmation; self-demotion refused; shared Serializable last-active-verified-admin guard; structured audit after commit; localized refusal reasons |
-| Archive a user | implemented | none | none | full | `users.archive` | Self-archive refused; same last-admin guard; ban and session deletion in the guarded transaction |
-| Request deletion of a user | implemented | none | none | full | `users.remove` | Self-delete refused; same last-admin guard and durable deletion request as self-service. Revokes credentials and fences spending immediately; fsyncs external suppression before pending acceptance; the same bounded cleanup as self-service removes the account only after confirmed stop and data cleanup, never claims early completion |
-| Request own account deletion | implemented | none | own | own | `settings.deleteAccount` | Cookie browser session only, protected/forced-2FA gate; exact DELETE confirmation, live non-impersonated session with primary `authenticatedAt` proof no older than five minutes (password or SSO re-sign-in; rotations preserve it), own fail-closed budget. Session identity only. Administrators transfer authority first. Returns durable pending acceptance only after external suppression is fsynced and revokes sessions; active settings UI requires fresh primary proof and typed confirmation. The minute worker completes bounded erasure only after positive live-stop evidence; accepted never means complete |
+| Change a user's role | implemented | none | none | full | `users.setRole` | Named confirmation; self-demotion refused; shared Serializable last-active-verified-admin guard; structured audit after commit; target credential lock precedes the snapshot; admin demotion revokes sessions with `impersonatedBy` matching the target in the same transaction; localized refusal reasons |
+| Archive a user | implemented | none | none | full | `users.archive` | Self-archive refused; same last-admin guard; ban and deletion of both own and actor-derived impersonation sessions in the guarded transaction |
+| Request deletion of a user | implemented | none | none | full | `users.remove` | Self-delete refused; same last-admin guard and durable deletion request as self-service. Revokes credentials (including actor-derived impersonation sessions) and fences spending immediately; fsyncs external suppression before pending acceptance; the same bounded cleanup as self-service removes the account only after confirmed stop and data cleanup, never claims early completion |
+| Request own account deletion | implemented | none | own | own | `settings.deleteAccount` | Cookie browser session only, protected/forced-2FA gate; exact DELETE confirmation, live non-impersonated session with primary `authenticatedAt` proof no older than five minutes (password or SSO re-sign-in; rotations preserve it), own fail-closed budget. Session identity only. Administrators transfer authority first. Returns durable pending acceptance only after external suppression is fsynced and revokes own and actor-derived impersonation sessions; active settings UI requires fresh primary proof and typed confirmation. The minute worker completes bounded erasure only after positive live-stop evidence; accepted never means complete |
 | Create an own CLI API key | implemented | none | own | own | `cliAccess.apiKeys.create` | Existing protected/forced-2FA gate; live session checked under credential lock before and after mint; revoked/expired session remains UNAUTHORIZED |
 | List own runner machines | implemented | none | own | own | `cliAccess.runners.list` | Cookie browser session only, protected/forced-2FA gate; fresh live non-impersonated browser session and ban check under the CLI-credential lock; cursor bounded; safe metadata only |
 | Read own runner operating limits | implemented | none | own | own | `cliAccess.runners.getLimits` | Same live verified non-impersonated browser gate under the credential lock; actual CLI-confirmed values, local ceilings, pending revision and safe acknowledgement only |
@@ -79,9 +79,16 @@ still satisfy the shared verified-admin, ban/deletion and forced-2FA policy;
 the saved session must be a non-impersonated browser sign-in session. The target's
 role, verification, ban or pending-deletion state cannot authorize or veto this
 return. Better Auth retains its origin/CSRF checks and session restoration;
-every other admin plugin endpoint continues to require active admin authority.
+only the exact cookie-only `POST /api/auth/admin/impersonate-user` also passes
+with active verified-admin authority. All other admin plugin paths and methods
+(including profile updates, unbanning, session management, future paths and
+near-miss spellings) are refused with `403 USE_ORPC_USER_MANAGEMENT` for an
+authorized admin. Non-allowlisted requests are refused before session lookup;
+admin OPTIONS is refused before CORS preflight. User management uses oRPC;
+no HTTP `update-user` fields pass.
 Impersonation session insertion also takes the actor's credential lock and
-rechecks the active actor and exact live parent within its committing transaction,
+holds SHARE on the actor row and rechecks the live verified admin role and exact
+live parent within its committing transaction,
 so delayed requests cannot retain a physically erased actor in a peer's session.
 
 Runner enrollment uses a per-run claim/exchange surface. Anonymous POSTs to

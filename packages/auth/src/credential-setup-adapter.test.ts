@@ -42,7 +42,11 @@ beforeEach(() => {
     accountId: "idp-key",
   });
   db.account.updateMany.mockResolvedValue({ count: 1 });
-  db.user.findUnique.mockResolvedValue({ deletionRequestedAt: null });
+  db.user.findUnique.mockResolvedValue({
+    deletionRequestedAt: null,
+    role: "admin",
+    emailVerified: true,
+  });
   db.user.update.mockResolvedValue(user);
   db.user.create.mockResolvedValue(user);
   db.user.updateMany.mockResolvedValue({ count: 1 });
@@ -71,7 +75,10 @@ describe("impersonation session insertion fence", () => {
     await insert();
     expect(db.$executeRaw.mock.calls.map((args) => args[1])).toEqual([
       `cli-credentials:${user.id}`,
+      user.id,
     ]);
+    const actorLock = db.$executeRaw.mock.calls[1]?.[0] as TemplateStringsArray;
+    expect(actorLock.join("?")).toContain('FROM "user" WHERE id = ? FOR SHARE');
     expect(db.session.findFirst).toHaveBeenCalledWith({
       where: {
         id: "parent",
@@ -96,6 +103,16 @@ describe("impersonation session insertion fence", () => {
       expect(db.session.create).not.toHaveBeenCalled();
     },
   );
+
+  it.each([
+    { role: "user", emailVerified: true },
+    { role: "superadmin", emailVerified: true },
+    { role: "admin", emailVerified: false },
+  ])("refuses an actor whose live admin authority changed: %j", async (actor) => {
+    db.user.findUnique.mockResolvedValue({ deletionRequestedAt: null, ...actor });
+    await expect(insert()).rejects.toMatchObject({ status: "UNAUTHORIZED" });
+    expect(db.session.create).not.toHaveBeenCalled();
+  });
 
   it("refuses when the exact parent was revoked while waiting", async () => {
     db.$executeRaw.mockImplementation(async () => {

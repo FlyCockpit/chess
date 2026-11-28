@@ -25,7 +25,7 @@ const state = vi.hoisted(() => ({
 // background consumers, or connecting to Postgres/Redis.
 vi.mock("@cockpit-chess/env/load-dotenv", () => ({}));
 vi.mock("@cockpit-chess/env/server", () => ({
-  env: { NODE_ENV: "development", CORS_ORIGIN: undefined },
+  env: { NODE_ENV: "development", CORS_ORIGIN: "https://app.example.test" },
   ADMIN_EMAILS: new Set(),
   FORCE_SSO: false,
 }));
@@ -503,7 +503,7 @@ describe("/api/auth password sign-in", () => {
 });
 
 describe("/api/auth password writes", () => {
-  it.each(["/change-password", "/reset-password", "/admin/set-user-password"])(
+  it.each(["/change-password", "/reset-password"])(
     "runs POST /api/auth%s inside the password-write lock, body intact and Authorization stripped",
     async (path) => {
       state.authHandler.mockImplementation(async (request: Request) => {
@@ -545,4 +545,31 @@ describe("/api/auth password writes", () => {
     expect(state.authHandler).toHaveBeenCalledOnce();
     expect(state.withPasswordWriteLock).not.toHaveBeenCalled();
   });
+});
+
+it("refuses admin plugin OPTIONS before configured CORS can answer preflight", async () => {
+  const response = await request("/api/auth/admin/impersonate-user", {
+    method: "OPTIONS",
+    headers: { origin: "https://app.example.test", "access-control-request-method": "POST" },
+  });
+  expect(response.status).toBe(403);
+  expect(await response.json()).toMatchObject({ error: "USE_ORPC_USER_MANAGEMENT" });
+  expect(state.authHandler).not.toHaveBeenCalled();
+});
+
+it("keeps CORS preflight on supported non-admin surfaces", async () => {
+  const response = await request("/api/auth/sign-in/email", {
+    method: "OPTIONS",
+    headers: { origin: "https://app.example.test", "access-control-request-method": "POST" },
+  });
+  expect(response.status).toBe(204);
+  expect(response.headers.get("access-control-allow-origin")).toBe("https://app.example.test");
+});
+
+it("blocks the HTTP admin password-reset surface before the handler or password lock", async () => {
+  const response = await request("/api/auth/admin/set-user-password", { method: "POST" });
+  expect(response.status).toBe(403);
+  expect(await response.json()).toMatchObject({ error: "USE_ORPC_USER_MANAGEMENT" });
+  expect(state.authHandler).not.toHaveBeenCalled();
+  expect(state.withPasswordWriteLock).not.toHaveBeenCalled();
 });

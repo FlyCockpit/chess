@@ -7,6 +7,7 @@ import {
   isInvitePending,
   recordResetLinkMailed,
 } from "@cockpit-chess/auth/password-reset-links";
+import { hasRole } from "@cockpit-chess/auth/roles";
 import { revokeRunnerMachinesInTransaction } from "@cockpit-chess/auth/runner-machine";
 import { runWithAllowedUserCreation } from "@cockpit-chess/auth/user-creation-policy";
 import { SUPPORTED_LOCALES } from "@cockpit-chess/config/locales";
@@ -445,24 +446,34 @@ export const usersRouter = {
           data: { reason: "SELF_DEMOTION" },
         });
       }
-      const change = await withAdminRemovalGuard(
-        input.userId,
-        async (tx, target) => {
-          if (target.role === input.role) return null;
-          await tx.user.update({
-            where: { id: target.id },
-            data: { role: input.role },
-            select: { id: true },
-          });
-          return { oldRole: target.role, newRole: input.role };
-        },
-        {
-          kind: "admin",
-          userId: context.session.user.id,
-          sessionId: context.session.session.id,
-          credential: context.credential,
-        },
-        input.role,
+      // Take the credential lock before the Serializable snapshot, as archive
+      // does: a just-committed impersonation must be visible to the delete sweep.
+      const change = await withCliCredentialSnapshotLock(input.userId, (timeout) =>
+        withAdminRemovalGuard(
+          input.userId,
+          async (tx, target) => {
+            if (target.role === input.role) return null;
+            await tx.user.update({
+              where: { id: target.id },
+              data: { role: input.role },
+              select: { id: true },
+            });
+            if (hasRole(target.role, "admin") && input.role !== "admin") {
+              // Impersonation sessions belong to the actor's authority even
+              // though their userId identifies the impersonated account.
+              await tx.session.deleteMany({ where: { impersonatedBy: target.id } });
+            }
+            return { oldRole: target.role, newRole: input.role };
+          },
+          {
+            kind: "admin",
+            userId: context.session.user.id,
+            sessionId: context.session.session.id,
+            credential: context.credential,
+          },
+          input.role,
+          timeout,
+        ),
       );
 
       if (change) {
@@ -516,7 +527,9 @@ export const usersRouter = {
               },
               select: { id: true },
             });
-            await tx.session.deleteMany({ where: { userId: input.userId } });
+            await tx.session.deleteMany({
+              where: { OR: [{ userId: input.userId }, { impersonatedBy: input.userId }] },
+            });
             await revokeRunnerMachinesInTransaction(tx, input.userId);
           },
           {

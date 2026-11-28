@@ -217,6 +217,10 @@ function logOrpcError(error: unknown) {
     log("[orpc] Unknown error:", error);
   }
 }
+// Unsupported admin methods must not be acknowledged as usable by CORS.
+// The gate refuses OPTIONS before session lookup, so preflight adds no DB work.
+app.options("/api/auth/admin/*", betterAuthAdminGate);
+
 if (env.CORS_ORIGIN) {
   app.use(
     "/*",

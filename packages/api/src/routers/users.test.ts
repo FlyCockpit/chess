@@ -1007,6 +1007,7 @@ describe("usersRouter", () => {
         db.user.findUnique.mockResolvedValue({ ...target, role });
         await expect(changeRole(role)).resolves.toEqual({ success: true });
         expect(db.user.update).not.toHaveBeenCalled();
+        expect(db.session.deleteMany).not.toHaveBeenCalled();
         expect(db.$queryRaw).not.toHaveBeenCalled();
         expect(audit).not.toHaveBeenCalled();
       },
@@ -1123,8 +1124,13 @@ describe("usersRouter", () => {
       expect(tx.$queryRaw.mock.invocationCallOrder[0]).toBeLessThan(
         write.mock.invocationCallOrder[0] ?? 0,
       );
-      if (operation === "archive")
-        expect(tx.session.deleteMany).toHaveBeenCalledWith({ where: { userId: "target" } });
+      expect(tx.session.deleteMany).toHaveBeenCalledExactlyOnceWith({
+        where:
+          operation === "archive"
+            ? { OR: [{ userId: "target" }, { impersonatedBy: "target" }] }
+            : { impersonatedBy: "target" },
+      });
+      expect(db.session.deleteMany).not.toHaveBeenCalled();
     });
 
     it("preserves the missing-target reason", async () => {

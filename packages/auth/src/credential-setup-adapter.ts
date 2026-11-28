@@ -13,6 +13,7 @@ import {
   isResetPasswordWrite,
   passwordWriteLockKey,
 } from "./password-write-lock.js";
+import { isAdminRole } from "./roles.js";
 import {
   deleteResetLinks,
   lockSetPasswordLinks,
@@ -336,6 +337,15 @@ export function createCredentialSetupAdapter(database = prisma) {
               database.$transaction(
                 async (client) => {
                   await lockCliCredentials(actorId, client);
+                  // Hold the actor row through insertion: role updates either
+                  // revoke this committed session or precede this fresh check.
+                  await client.$executeRaw`SELECT id FROM "user" WHERE id = ${actorId} FOR SHARE`;
+                  const actor = await client.user.findUnique({
+                    where: { id: actorId },
+                    select: { role: true, emailVerified: true },
+                  });
+                  if (!actor?.emailVerified || !isAdminRole(actor.role))
+                    throw new APIError("UNAUTHORIZED");
                   if (!(await ownerActiveInTransaction(client, actorId)))
                     throw new APIError("UNAUTHORIZED");
                   const parent = await client.session.findFirst({
