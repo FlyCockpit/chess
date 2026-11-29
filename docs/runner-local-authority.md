@@ -273,12 +273,17 @@ Native identity differs by platform:
   used. Birth display has one-second precision: a same-second PID reuse collision
   conservatively stays LOCKED. Equal birth or approximate age never proves death.
   Native macOS acceptance remains unexecuted on the Linux development host.
-- Windows uses native `GetProcessTimes` FILETIME, the boot GUID from
-  `NtQuerySystemInformation(SystemBootEnvironmentInformation)`, and registry machine
-  GUID through noninteractive PowerShell/.NET. A zero-time native wait distinguishes
-  an irrevocably exited process object retained by another handle. Unavailable
-  PowerShell, restricted native APIs or permissions fail closed. Native Windows
-  acceptance remains unexecuted on the Linux development host.
+- Windows uses native `GetProcessTimes` FILETIME, a deterministic boot UUID derived
+  from the unbiased kernel boot timestamp (`BootTime - BootTimeBias`) via
+  `NtQuerySystemInformation(SystemTimeOfDayInformation)`, and the registry machine
+  GUID through a reusable noninteractive PowerShell/.NET in-memory `Reflection.Emit`
+  helper using per-request UUID/PID response correlation (preferring fixed OS-installed
+  `Program Files\PowerShell\7\pwsh.exe` when regular and non-symlink, falling back to
+  canonical `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe` without
+  searching `PATH`). A zero-time native wait distinguishes an irrevocably exited
+  process object retained by another handle. Unavailable PowerShell, restricted native
+  APIs, protocol desyncs, timeouts or permissions fail closed. Native Windows lock and
+  package checks run on GitHub Actions `windows-latest`.
 
 Every platform rejects missing, all-zero and all-FF machine/boot identity sentinels.
 Native helper commands use fixed executable paths and bounded execution/output,

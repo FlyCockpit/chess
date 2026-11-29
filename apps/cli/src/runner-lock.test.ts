@@ -39,11 +39,13 @@ vi.mock("node:fs/promises", async (original) => {
 });
 
 import {
+  createWindowsIdentityClient,
   deriveWindowsBootId,
   ownerIsDead,
   parseWindowsIdentityOutput,
   processIdentity,
   RunnerLock,
+  resolveWindowsPowerShellCandidates,
   runIdentityCommand,
   windowsIdentityEnv,
 } from "./runner-lock";
@@ -289,7 +291,10 @@ describe("Windows identity contract (cross-platform)", () => {
       WINDIR: "C:\\Windows",
       ComSpec: "C:\\Windows\\System32\\cmd.exe",
       PATHEXT: ".COM;.EXE;.BAT;.CMD",
-      PSModulePath: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\Modules",
+      PSModulePath: "",
+      POWERSHELL_TELEMETRY_OPTOUT: "1",
+      POWERSHELL_UPDATECHECK: "Off",
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1",
       TEMP: "C:\\Temp\\probe",
       TMP: "C:\\Temp\\probe",
       PATH: "C:\\Windows\\System32;C:\\Windows;C:\\Windows\\System32\\WindowsPowerShell\\v1.0",
@@ -297,6 +302,42 @@ describe("Windows identity contract (cross-platform)", () => {
     expect("OPENROUTER_API_KEY" in env).toBe(false);
     expect("NODE_OPTIONS" in env).toBe(false);
     expect("USERPROFILE" in env).toBe(false);
+
+    // Canonical C:\Windows wins over an environment-supplied SystemRoot when present.
+    expect(
+      resolveWindowsPowerShellCandidates(
+        { SystemRoot: "D:\\Windows", PATH: "C:\\evil" },
+        (candidate) =>
+          candidate === "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" ||
+          candidate === "D:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" ||
+          candidate === "D:\\Program Files\\PowerShell\\7\\pwsh.exe",
+      ),
+    ).toEqual(["C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"]);
+
+    // Non-C: Windows installs work only when C:\Windows PowerShell is absent and
+    // SystemRoot matches <Drive>:\Windows with verified executables.
+    expect(
+      resolveWindowsPowerShellCandidates(
+        { SystemRoot: "D:\\Windows", PATH: "C:\\evil" },
+        (candidate) =>
+          candidate === "D:\\Program Files\\PowerShell\\7\\pwsh.exe" ||
+          candidate === "D:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+      ),
+    ).toEqual([
+      "D:\\Program Files\\PowerShell\\7\\pwsh.exe",
+      "D:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+    ]);
+
+    // Arbitrary or traversal SystemRoot paths and unverified candidates fail closed ([]).
+    expect(
+      resolveWindowsPowerShellCandidates(
+        { SystemRoot: "C:\\Users\\alice\\fake-windows" },
+        (candidate) => candidate.startsWith("C:\\Users\\alice\\fake-windows"),
+      ),
+    ).toEqual([]);
+    expect(
+      resolveWindowsPowerShellCandidates({ SystemRoot: "C:\\Windows\\..\\evil" }, () => false),
+    ).toEqual([]);
   });
 
   it("derives a deterministic boot UUID from unbiased boot time arithmetic and changes it across reboots", () => {
@@ -395,6 +436,64 @@ describe("Windows identity contract (cross-platform)", () => {
       }),
     ).rejects.toThrow("stderr exceeded bound");
   });
+
+  it("serializes persistent helper queries, correlates request IDs against split output, falls back across candidates, and fails closed on protocol or timeout faults", async () => {
+    const mockHelper = `
+      const readline = require("node:readline");
+      process.stdout.write("READY\\n");
+      const rl = readline.createInterface({ input: process.stdin });
+      rl.on("line", (raw) => {
+        const [reqId, pid] = raw.split(" ");
+        if (pid === "101") setTimeout(() => process.stdout.write(reqId + " 101 1001|1000|0|${machine}\\n"), 40);
+        else if (pid === "102") process.stdout.write(reqId + " 102 1002|1000|0|${machine}\\n");
+        else if (pid === "4") process.stdout.write(reqId + " 4 ERR:OpenProcess:5\\n");
+        else if (pid === "999") process.stdout.write(reqId + " 999 null\\n");
+        else if (pid === "500") process.stdout.write(reqId + " 500 ERR:BootQueryFailed\\n");
+        else if (pid === "600") process.stdout.write(reqId + " 600 line1\\n" + reqId + " 600 line2\\n");
+        else if (pid === "700") process.stdout.write(reqId + " 700 " + "x".repeat(256) + "\\n");
+        else if (pid === "800") { /* hang until timeout */ }
+        else if (pid === "901") {
+          process.stdout.write(reqId + " 901 null\\n");
+          setTimeout(() => process.stdout.write(reqId + " 901 null\\n"), 30);
+        } else if (pid === "902") {
+          /* silent: delayed duplicate from 901 must never satisfy 902 */
+        }
+      });
+    `;
+    const client = createWindowsIdentityClient({
+      candidates: [join(tmpdir(), "definitely-missing-pwsh-binary-xyz"), process.execPath],
+      args: ["-e", mockHelper],
+      env: process.env as Record<string, string>,
+      timeoutMs: 300,
+      idleMs: 1_000,
+      maxOutputBytes: 192,
+    });
+    try {
+      const [first, second] = await Promise.all([client.query(101), client.query(102)]);
+      expect(first).toBe(`1001|1000|0|${machine}`);
+      expect(second).toBe(`1002|1000|0|${machine}`);
+      expect(await client.query(999)).toBe("null");
+      // Per-PID access denial fails closed without tearing down the helper.
+      await expect(client.query(4)).rejects.toThrow("ERR:OpenProcess:5");
+      expect(await client.query(102)).toBe(`1002|1000|0|${machine}`);
+      // Host error tears down the helper and restarts cleanly on the next query.
+      await expect(client.query(500)).rejects.toThrow("ERR:BootQueryFailed");
+      expect(await client.query(102)).toBe(`1002|1000|0|${machine}`);
+      // Split delayed duplicate line from PID 901 must NEVER resolve PID 902 to "null".
+      const splitResults = await Promise.allSettled([client.query(901), client.query(902)]);
+      expect(splitResults[0]).toEqual({ status: "fulfilled", value: "null" });
+      expect(splitResults[1]?.status).toBe("rejected");
+      if (splitResults[1]?.status === "rejected") {
+        expect(String(splitResults[1].reason)).toMatch(/protocol desync|timed out/);
+      }
+      // Coalesced multiline desync, output overflow, and timeout all fail closed.
+      await expect(client.query(600)).rejects.toThrow("protocol desync");
+      await expect(client.query(700)).rejects.toThrow("output exceeded bound");
+      await expect(client.query(800)).rejects.toThrow("timed out");
+    } finally {
+      client.close();
+    }
+  });
   it("rejects v2/v3 cross-version lock records and candidate names in both directions", async () => {
     const root = await mkdtemp(join(tmpdir(), "cp-lock-compat-"));
     roots.push(root);
@@ -468,8 +567,22 @@ describe.skipIf(process.platform !== "win32")("native Windows identity and Runne
     await new Promise<void>((resolve) => child.once("close", () => resolve()));
     expect(await processIdentity(deadPid)).toBeUndefined();
     expect(await processIdentity(0x7ffffff0)).toBeUndefined();
-    // PID 4 (Windows System) returns ERROR_ACCESS_DENIED; must fail closed, never report dead.
-    await expect(processIdentity(4)).rejects.toThrow();
+    // PID 4 (Windows System) is live: standard users get ERROR_ACCESS_DENIED
+    // (must fail closed) while elevated CI runners can read its live identity.
+    // Either way it must never be reported dead (`undefined`).
+    let systemPidResult: Awaited<ReturnType<typeof processIdentity>> | "rejected" = "rejected";
+    try {
+      systemPidResult = await processIdentity(4);
+    } catch {
+      systemPidResult = "rejected";
+    }
+    if (systemPidResult !== "rejected") {
+      expect(systemPidResult).toBeDefined();
+      expect(systemPidResult?.pid).toBe(4);
+      expect(systemPidResult?.platform).toBe("win32");
+      expect(systemPidResult?.machine).toBe(selfA?.machine);
+      expect(systemPidResult?.boot).toBe(selfA?.boot);
+    }
   }, 90_000);
 
   it("acquires, fences contention, preserves live locks across boot-ID mismatch, releases, and reclaims a crashed Windows holder", async () => {
@@ -508,7 +621,7 @@ describe.skipIf(process.platform !== "win32")("native Windows identity and Runne
         "-e",
         script,
       ],
-      { timeout: 30_000, windowsHide: true },
+      { timeout: 60_000, windowsHide: true },
     );
 
     const reclaimed = await RunnerLock.acquire(lockPath);

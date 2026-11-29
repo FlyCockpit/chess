@@ -1,12 +1,13 @@
-import { spawn } from "node:child_process";
+import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, constants, fsyncSync, linkSync, openSync } from "node:fs";
+import { closeSync, constants, fsyncSync, linkSync, lstatSync, openSync } from "node:fs";
 import { link, lstat, open, opendir, readFile, readlink, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, win32 } from "node:path";
 import { z } from "zod";
 
 const WINDOWS_COMMAND_TIMEOUT_MS = 30_000;
+const WINDOWS_HELPER_IDLE_MS = 5_000;
 const POSIX_COMMAND_TIMEOUT_MS = 10_000;
 const MAX_COMMAND_OUTPUT_BYTES = 16_384;
 const identityFields = z.strictObject({
@@ -52,13 +53,82 @@ export class RunnerLockError extends Error {
   }
 }
 
+function isTrustedWindowsExecutable(filePath: string): boolean {
+  try {
+    const fileStat = lstatSync(filePath);
+    if (!fileStat.isFile() || fileStat.isSymbolicLink()) return false;
+    let current = win32.dirname(filePath);
+    const root = win32.parse(filePath).root;
+    while (current && current.toLowerCase() !== root.toLowerCase()) {
+      const dirStat = lstatSync(current);
+      if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) return false;
+      const parent = win32.dirname(current);
+      if (parent === current) break;
+      current = parent;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function resolveWindowsSystemRoot(
+  sourceEnv: NodeJS.ProcessEnv = process.env,
+  isTrustedFile: (filePath: string) => boolean = isTrustedWindowsExecutable,
+): string {
+  // Prefer canonical C:\Windows when Windows PowerShell exists there so an
+  // environment-supplied SystemRoot cannot redirect execution to another tree.
+  const defaultRoot = "C:\\Windows";
+  const defaultPowerShell = win32.join(
+    defaultRoot,
+    "System32",
+    "WindowsPowerShell",
+    "v1.0",
+    "powershell.exe",
+  );
+  if (isTrustedFile(defaultPowerShell)) return defaultRoot;
+  const raw = sourceEnv.SystemRoot || sourceEnv.SYSTEMROOT || sourceEnv.WINDIR || "";
+  if (/^[A-Za-z]:\\Windows$/i.test(raw)) {
+    const candidatePowerShell = win32.join(
+      raw,
+      "System32",
+      "WindowsPowerShell",
+      "v1.0",
+      "powershell.exe",
+    );
+    if (isTrustedFile(candidatePowerShell)) return raw;
+  }
+  return defaultRoot;
+}
+
+export function resolveWindowsPowerShellCandidates(
+  sourceEnv: NodeJS.ProcessEnv = process.env,
+  isTrustedFile: (filePath: string) => boolean = isTrustedWindowsExecutable,
+): string[] {
+  const systemRoot = resolveWindowsSystemRoot(sourceEnv, isTrustedFile);
+  const systemDrive = /^[A-Za-z]:/.exec(systemRoot)?.[0] ?? "C:";
+  const powershell51 = win32.join(
+    systemRoot,
+    "System32",
+    "WindowsPowerShell",
+    "v1.0",
+    "powershell.exe",
+  );
+  // Prefer OS-installed Program Files PowerShell 7 when verified; never search PATH.
+  const pwsh7 = win32.join(`${systemDrive}\\`, "Program Files", "PowerShell", "7", "pwsh.exe");
+  const candidates: string[] = [];
+  if (isTrustedFile(pwsh7)) candidates.push(pwsh7);
+  if (isTrustedFile(powershell51)) candidates.push(powershell51);
+  return candidates;
+}
+
 export function windowsIdentityEnv(
   sourceEnv: NodeJS.ProcessEnv = process.env,
   tempDir = tmpdir(),
+  isTrustedFile: (filePath: string) => boolean = isTrustedWindowsExecutable,
 ): Record<string, string> {
   // Native identity helpers never inherit provider keys, runner credentials or NODE_OPTIONS.
-  const systemRoot =
-    sourceEnv.SystemRoot || sourceEnv.SYSTEMROOT || sourceEnv.WINDIR || "C:\\Windows";
+  const systemRoot = resolveWindowsSystemRoot(sourceEnv, isTrustedFile);
   const systemDrive = /^[A-Za-z]:/.exec(systemRoot)?.[0] ?? "C:";
   const system32 = win32.join(systemRoot, "System32");
   const powershellDir = win32.join(system32, "WindowsPowerShell", "v1.0");
@@ -68,7 +138,10 @@ export function windowsIdentityEnv(
     WINDIR: systemRoot,
     ComSpec: win32.join(system32, "cmd.exe"),
     PATHEXT: ".COM;.EXE;.BAT;.CMD",
-    PSModulePath: win32.join(powershellDir, "Modules"),
+    PSModulePath: "",
+    POWERSHELL_TELEMETRY_OPTOUT: "1",
+    POWERSHELL_UPDATECHECK: "Off",
+    DOTNET_CLI_TELEMETRY_OPTOUT: "1",
     TEMP: tempDir,
     TMP: tempDir,
     PATH: `${system32};${systemRoot};${powershellDir}`,
@@ -175,6 +248,19 @@ export async function runIdentityCommand(
       child.kill();
       finish(new Error("identity helper timed out"));
     }, timeoutMs);
+    child.once("error", (error) => finish(error));
+    child.once("close", (code, signal) => {
+      if (code === 0 && signal === null) {
+        finish(undefined, Buffer.concat(stdoutChunks).toString("utf8").trim());
+      } else {
+        finish(new Error(`identity helper failed (${code ?? signal ?? "unknown"})`));
+      }
+    });
+    if (!child.stdout || !child.stderr) {
+      child.kill();
+      finish(new Error("identity helper stdio unavailable"));
+      return;
+    }
     child.stdout.on("data", (chunk: Buffer) => {
       stdoutBytes += chunk.byteLength;
       if (stdoutBytes > maxOutputBytes) {
@@ -191,13 +277,13 @@ export async function runIdentityCommand(
         finish(new Error("identity helper stderr exceeded bound"));
       }
     });
-    child.once("error", (error) => finish(error));
-    child.once("close", (code, signal) => {
-      if (code === 0 && signal === null) {
-        finish(undefined, Buffer.concat(stdoutChunks).toString("utf8").trim());
-      } else {
-        finish(new Error(`identity helper failed (${code ?? signal ?? "unknown"})`));
-      }
+    child.stdout.on("error", (error) => {
+      child.kill();
+      finish(error);
+    });
+    child.stderr.on("error", (error) => {
+      child.kill();
+      finish(error);
     });
   });
 }
@@ -205,6 +291,349 @@ export async function runIdentityCommand(
 function command(file: string, args: string[]): Promise<string> {
   return runIdentityCommand(file, args);
 }
+
+// Pure in-memory Reflection.Emit P/Invoke avoids Add-Type/csc.exe temp DLL
+// compilation and cmdlet/module loading. The script is static (zero interpolation):
+// each line on stdin is `<uuid> <pid>`, and every response echoes `<uuid> <pid> `
+// so split/delayed stdout lines can never answer a different query. Host identity
+// (MachineGuid + kernel SystemTimeOfDayInformation BootTime/BootTimeBias) is
+// verified BEFORE checking the PID so host failures always fail closed.
+const WINDOWS_IDENTITY_SCRIPT = `$ErrorActionPreference='Stop'
+$asm=[Reflection.Emit.AssemblyBuilder]::DefineDynamicAssembly([Reflection.AssemblyName]::new('CpId'),[Reflection.Emit.AssemblyBuilderAccess]::Run)
+$tb=$asm.DefineDynamicModule('CpId').DefineType('N','Public,Abstract,Sealed')
+$ma=[Reflection.MethodAttributes]'Public,Static,PinvokeImpl,HideBySig'
+$ctor=[Runtime.InteropServices.DllImportAttribute].GetConstructor(@([string]))
+$sle=[Runtime.InteropServices.DllImportAttribute].GetField('SetLastError')
+function D($n,$l,$r,$p,$s){$mth=$tb.DefineMethod($n,$ma,$r,[Type[]]$p);$mth.SetCustomAttribute([Reflection.Emit.CustomAttributeBuilder]::new($ctor,@($l),[Reflection.FieldInfo[]]@($sle),@($s)))}
+D OpenProcess kernel32.dll ([IntPtr]) @([uint32],[bool],[int]) $true
+D CloseHandle kernel32.dll ([bool]) @([IntPtr]) $false
+D WaitForSingleObject kernel32.dll ([uint32]) @([IntPtr],[uint32]) $true
+D GetProcessTimes kernel32.dll ([bool]) @([IntPtr],[long].MakeByRefType(),[long].MakeByRefType(),[long].MakeByRefType(),[long].MakeByRefType()) $true
+D NtQuerySystemInformation ntdll.dll ([int]) @([int],[IntPtr],[uint32],[uint32].MakeByRefType()) $false
+$t=$tb.CreateType()
+$ic=[Globalization.CultureInfo]::InvariantCulture
+[Console]::Out.WriteLine('READY')
+[Console]::Out.Flush()
+while($null -ne ($line=[Console]::In.ReadLine())){
+  $reqId='';$reqPid=''
+  try{
+    if($line -notmatch '^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}) ([1-9][0-9]*)$'){throw 'InvalidRequest'}
+    $reqId=$Matches[1];$reqPid=$Matches[2]
+    [int]$targetPid=0
+    if(-not [int]::TryParse($reqPid,[Globalization.NumberStyles]::None,$ic,[ref]$targetPid) -or $targetPid -le 0){throw 'InvalidPid'}
+    $m=[Microsoft.Win32.Registry]::GetValue('HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Cryptography','MachineGuid',$null)
+    if($m -isnot [string] -or -not $m){throw 'NoMachineGuid'}
+    $buf=[Runtime.InteropServices.Marshal]::AllocHGlobal(64)
+    try{
+      [uint32]$n=0
+      if($t::NtQuerySystemInformation(3,$buf,[uint32]48,[ref]$n) -ne 0 -or $n -lt 48){throw 'BootQueryFailed'}
+      $bt=[Runtime.InteropServices.Marshal]::ReadInt64($buf,0)
+      $btb=[Runtime.InteropServices.Marshal]::ReadInt64($buf,32)
+    }finally{[Runtime.InteropServices.Marshal]::FreeHGlobal($buf)}
+    if(($bt - $btb) -le 0){throw 'InvalidBootTime'}
+    $h=$t::OpenProcess([uint32]0x101000,$false,$targetPid)
+    if($h -eq [IntPtr]::Zero){
+      $e=[Runtime.InteropServices.Marshal]::GetLastWin32Error()
+      if($e -eq 87){[Console]::Out.WriteLine("$reqId $reqPid null");[Console]::Out.Flush();continue}
+      throw "OpenProcess:$e"
+    }
+    try{
+      $st=$t::WaitForSingleObject($h,[uint32]0)
+      if($st -eq 0){[Console]::Out.WriteLine("$reqId $reqPid null");[Console]::Out.Flush();continue}
+      if($st -ne 258){throw "Wait:$st"}
+      [long]$b=0;[long]$ex=0;[long]$k=0;[long]$u=0
+      if(-not $t::GetProcessTimes($h,[ref]$b,[ref]$ex,[ref]$k,[ref]$u)){throw 'TimesFailed'}
+    }finally{[void]$t::CloseHandle($h)}
+    [Console]::Out.WriteLine("$reqId $reqPid $($b.ToString($ic))|$($bt.ToString($ic))|$($btb.ToString($ic))|$($m.ToLowerInvariant())")
+    [Console]::Out.Flush()
+  }catch{
+    $msg=($_.Exception.Message -replace '[\\r\\n]+',' ')
+    [Console]::Out.WriteLine("$reqId $reqPid ERR:$msg")
+    [Console]::Out.Flush()
+  }
+}`;
+
+type UnreffableStream = {
+  ref?: () => void;
+  unref?: () => void;
+};
+
+function setChildRef(child: ChildProcessWithoutNullStreams, keepAlive: boolean): void {
+  const streams: Array<UnreffableStream | null | undefined> = [
+    child.stdin as unknown as UnreffableStream | null | undefined,
+    child.stdout as unknown as UnreffableStream | null | undefined,
+    child.stderr as unknown as UnreffableStream | null | undefined,
+  ];
+  if (keepAlive) {
+    child.ref();
+    for (const stream of streams) stream?.ref?.();
+  } else {
+    child.unref();
+    for (const stream of streams) stream?.unref?.();
+  }
+}
+
+export interface WindowsIdentityClientOptions {
+  candidates?: string[];
+  args?: string[];
+  env?: Record<string, string>;
+  timeoutMs?: number;
+  idleMs?: number;
+  maxOutputBytes?: number;
+}
+
+export interface WindowsIdentityClient {
+  query(pid: number): Promise<string>;
+  close(): void;
+}
+
+interface HelperWaiter {
+  resolve: (line: string) => void;
+  reject: (error: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+interface HelperSession {
+  child: ChildProcessWithoutNullStreams;
+  stdoutChunks: Buffer[];
+  stdoutBytes: number;
+  stderrBytes: number;
+  pending: HelperWaiter | undefined;
+  closed: boolean;
+  onProcessExit: () => void;
+}
+
+export function createWindowsIdentityClient(
+  options: WindowsIdentityClientOptions = {},
+): WindowsIdentityClient {
+  const timeoutMs = options.timeoutMs ?? WINDOWS_COMMAND_TIMEOUT_MS;
+  const idleMs = options.idleMs ?? WINDOWS_HELPER_IDLE_MS;
+  const maxOutputBytes = options.maxOutputBytes ?? MAX_COMMAND_OUTPUT_BYTES;
+  let session: HelperSession | undefined;
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  let queue: Promise<void> = Promise.resolve();
+  let queuedCount = 0;
+
+  const clearIdleTimer = () => {
+    if (idleTimer !== undefined) {
+      clearTimeout(idleTimer);
+      idleTimer = undefined;
+    }
+  };
+
+  const abortSession = (target: HelperSession, reason: Error) => {
+    if (target.closed) return;
+    target.closed = true;
+    if (session === target) {
+      clearIdleTimer();
+      session = undefined;
+    }
+    process.off("exit", target.onProcessExit);
+    const waiter = target.pending;
+    target.pending = undefined;
+    if (waiter) {
+      clearTimeout(waiter.timer);
+      waiter.reject(reason);
+    }
+    try {
+      target.child.stdin?.end();
+    } catch {
+      // Ignore cleanup errors on already-closed streams.
+    }
+    try {
+      target.child.kill();
+    } catch {
+      // Ignore cleanup errors on already-exited helpers.
+    }
+  };
+
+  const waitForLine = (target: HelperSession): Promise<string> =>
+    new Promise<string>((resolve, reject) => {
+      if (target.closed) {
+        reject(new Error("identity helper closed"));
+        return;
+      }
+      const timer = setTimeout(() => {
+        abortSession(target, new Error("identity helper timed out"));
+      }, timeoutMs);
+      target.pending = { resolve, reject, timer };
+    });
+
+  const spawnCandidate = async (executable: string): Promise<HelperSession> => {
+    const args = options.args ?? [
+      "-NoLogo",
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      WINDOWS_IDENTITY_SCRIPT,
+    ];
+    const env = options.env ?? windowsIdentityEnv();
+    const child = spawn(executable, args, {
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+      env,
+    });
+    const target: HelperSession = {
+      child,
+      stdoutChunks: [],
+      stdoutBytes: 0,
+      stderrBytes: 0,
+      pending: undefined,
+      closed: false,
+      onProcessExit: () => {
+        abortSession(target, new Error("identity helper closed on exit"));
+      },
+    };
+    process.once("exit", target.onProcessExit);
+
+    child.once("error", (error) => {
+      abortSession(target, error);
+    });
+    child.once("close", (code, signal) => {
+      abortSession(target, new Error(`identity helper failed (${code ?? signal ?? "unknown"})`));
+    });
+    if (!child.stdin || !child.stdout || !child.stderr) {
+      const error = new Error("identity helper stdio unavailable");
+      abortSession(target, error);
+      throw error;
+    }
+    child.stdin.on("error", (error) => {
+      abortSession(target, error);
+    });
+    child.stdout.on("error", (error) => {
+      abortSession(target, error);
+    });
+    child.stderr.on("error", (error) => {
+      abortSession(target, error);
+    });
+    child.stdout.on("data", (chunk: Buffer) => {
+      if (target.closed) return;
+      if (!target.pending) {
+        abortSession(target, new Error("identity helper protocol desync"));
+        return;
+      }
+      target.stdoutBytes += chunk.byteLength;
+      if (target.stdoutBytes > maxOutputBytes) {
+        abortSession(target, new Error("identity helper output exceeded bound"));
+        return;
+      }
+      target.stdoutChunks.push(chunk);
+      if (!chunk.includes(0x0a)) return;
+      const combined = Buffer.concat(target.stdoutChunks);
+      const newlineIndex = combined.indexOf(0x0a);
+      if (newlineIndex !== combined.byteLength - 1) {
+        abortSession(target, new Error("identity helper protocol desync"));
+        return;
+      }
+      const line = combined.subarray(0, newlineIndex).toString("utf8").replace(/\r$/, "");
+      target.stdoutChunks = [];
+      target.stdoutBytes = 0;
+      const waiter = target.pending;
+      target.pending = undefined;
+      clearTimeout(waiter.timer);
+      waiter.resolve(line);
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      if (target.closed) return;
+      target.stderrBytes += chunk.byteLength;
+      if (target.stderrBytes > maxOutputBytes) {
+        abortSession(target, new Error("identity helper stderr exceeded bound"));
+      }
+    });
+
+    const ready = await waitForLine(target);
+    if (ready !== "READY") {
+      abortSession(target, new Error("identity helper unexpected banner"));
+      throw new Error("identity helper unexpected banner");
+    }
+    return target;
+  };
+
+  const ensureSession = async (): Promise<HelperSession> => {
+    if (session && !session.closed) return session;
+    const candidates = options.candidates ?? resolveWindowsPowerShellCandidates();
+    if (candidates.length === 0) throw new RunnerLockError("STORAGE");
+    let lastError: unknown;
+    for (const executable of candidates) {
+      try {
+        const started = await spawnCandidate(executable);
+        session = started;
+        return started;
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    throw lastError instanceof Error ? lastError : new RunnerLockError("STORAGE");
+  };
+
+  const scheduleIdleClose = (target: HelperSession) => {
+    clearIdleTimer();
+    idleTimer = setTimeout(() => {
+      if (session === target && queuedCount === 0) {
+        abortSession(target, new Error("identity helper idle closed"));
+      }
+    }, idleMs);
+    idleTimer.unref();
+  };
+
+  return {
+    query(pid: number): Promise<string> {
+      if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0x7fffffff) {
+        return Promise.reject(new RunnerLockError("STORAGE"));
+      }
+      queuedCount += 1;
+      const run = queue.then(async () => {
+        clearIdleTimer();
+        if (session && !session.closed) setChildRef(session.child, true);
+        try {
+          const active = await ensureSession();
+          const requestId = randomUUID();
+          const expectedPrefix = `${requestId} ${pid} `;
+          const responsePromise = waitForLine(active);
+          try {
+            active.child.stdin.write(`${requestId} ${pid}\n`);
+          } catch (error) {
+            abortSession(
+              active,
+              error instanceof Error ? error : new Error("identity helper write failed"),
+            );
+          }
+          const rawLine = await responsePromise;
+          if (!rawLine.startsWith(expectedPrefix)) {
+            abortSession(active, new Error("identity helper protocol desync"));
+            throw new Error("identity helper protocol desync");
+          }
+          const line = rawLine.slice(expectedPrefix.length);
+          if (line.startsWith("ERR:")) {
+            if (!/^ERR:OpenProcess:[1-9][0-9]*$/.test(line)) {
+              abortSession(active, new Error(line));
+            }
+            throw new Error(line);
+          }
+          return line;
+        } finally {
+          queuedCount -= 1;
+          if (queuedCount === 0 && session && !session.closed) {
+            setChildRef(session.child, false);
+            scheduleIdleClose(session);
+          }
+        }
+      });
+      queue = run.then(
+        () => undefined,
+        () => undefined,
+      );
+      return run;
+    },
+    close(): void {
+      if (session) {
+        abortSession(session, new Error("identity helper closed"));
+      }
+    },
+  };
+}
+
+const defaultWindowsIdentityClient = createWindowsIdentityClient();
 
 /** Exact native creation identity. Missing tools/permissions/ambiguous results fail closed. */
 export async function processIdentity(pid: number): Promise<ProcessIdentity | undefined> {
@@ -291,61 +720,13 @@ export async function processIdentity(pid: number): Promise<ProcessIdentity | un
     return identity;
   }
   if (process.platform === "win32") {
-    // Pure in-memory Reflection.Emit P/Invoke avoids Add-Type/csc.exe temp DLL
-    // compilation and Defender stalls. Host identity (MachineGuid + kernel
-    // SystemTimeOfDayInformation BootTime/BootTimeBias) is verified BEFORE
-    // checking pid so host failures always fail closed. The only interpolation
-    // is an already bounded numeric PID; no shell is used.
-    const script = `$ErrorActionPreference='Stop'
-$m=[Microsoft.Win32.Registry]::GetValue('HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Cryptography','MachineGuid',$null)
-if($m -isnot [string] -or -not $m){throw 'NoMachineGuid'}
-$asm=[AppDomain]::CurrentDomain.DefineDynamicAssembly((New-Object Reflection.AssemblyName 'CpId'),[Reflection.Emit.AssemblyBuilderAccess]::Run)
-$tb=$asm.DefineDynamicModule('CpId').DefineType('N','Public,Abstract,Sealed')
-$ma=[Reflection.MethodAttributes]'Public,Static,PinvokeImpl,HideBySig'
-$ctor=[Runtime.InteropServices.DllImportAttribute].GetConstructor(@([string]))
-$sle=[Runtime.InteropServices.DllImportAttribute].GetField('SetLastError')
-function D($n,$l,$r,$p,$s){$mth=$tb.DefineMethod($n,$ma,$r,$p);$mth.SetCustomAttribute((New-Object Reflection.Emit.CustomAttributeBuilder($ctor,@($l),@($sle),@($s))))}
-D OpenProcess kernel32.dll ([IntPtr]) @([uint32],[bool],[int]) $true
-D CloseHandle kernel32.dll ([bool]) @([IntPtr]) $false
-D WaitForSingleObject kernel32.dll ([uint32]) @([IntPtr],[uint32]) $true
-D GetProcessTimes kernel32.dll ([bool]) @([IntPtr],[long].MakeByRefType(),[long].MakeByRefType(),[long].MakeByRefType(),[long].MakeByRefType()) $true
-D NtQuerySystemInformation ntdll.dll ([int]) @([int],[IntPtr],[uint32],[uint32].MakeByRefType()) $false
-$t=$tb.CreateType()
-$buf=[Runtime.InteropServices.Marshal]::AllocHGlobal(64)
-try{
-  [uint32]$n=0
-  if($t::NtQuerySystemInformation(3,$buf,[uint32]48,[ref]$n) -ne 0 -or $n -lt 48){throw 'BootQueryFailed'}
-  $bt=[Runtime.InteropServices.Marshal]::ReadInt64($buf,0)
-  $btb=[Runtime.InteropServices.Marshal]::ReadInt64($buf,32)
-}finally{[Runtime.InteropServices.Marshal]::FreeHGlobal($buf)}
-if(($bt - $btb) -le 0){throw 'InvalidBootTime'}
-$h=$t::OpenProcess([uint32]0x101000,$false,${pid})
-if($h -eq [IntPtr]::Zero){
-  $e=[Runtime.InteropServices.Marshal]::GetLastWin32Error()
-  if($e -eq 87){'null';exit}
-  throw "OpenProcess:$e"
-}
-try{
-  $st=$t::WaitForSingleObject($h,[uint32]0)
-  if($st -eq 0){'null';exit}
-  if($st -ne 258){throw "Wait:$st"}
-  [long]$b=0;[long]$ex=0;[long]$k=0;[long]$u=0
-  if(-not $t::GetProcessTimes($h,[ref]$b,[ref]$ex,[ref]$k,[ref]$u)){throw 'TimesFailed'}
-}finally{[void]$t::CloseHandle($h)}
-$ic=[Globalization.CultureInfo]::InvariantCulture
-"$($b.ToString($ic))|$($bt.ToString($ic))|$($btb.ToString($ic))|$($m.ToLowerInvariant())"`;
-    const systemRoot =
-      process.env.SystemRoot || process.env.SYSTEMROOT || process.env.WINDIR || "C:\\Windows";
-    const powershell = join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-    const output = await command(powershell, [
-      "-NoProfile",
-      "-NonInteractive",
-      "-InputFormat",
-      "None",
-      "-Command",
-      script,
-    ]);
-    return parseWindowsIdentityOutput(pid, output);
+    const output = await defaultWindowsIdentityClient.query(pid);
+    try {
+      return parseWindowsIdentityOutput(pid, output);
+    } catch (error) {
+      defaultWindowsIdentityClient.close();
+      throw error;
+    }
   }
   throw new RunnerLockError("STORAGE");
 }
