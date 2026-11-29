@@ -94,14 +94,17 @@ async function readLiveInfo(userId: string, keyHash: string): Promise<Live> {
         // A loaded key and its lease do not authorize a request after deletion.
         // Recheck both authority and the original deadlines at the actual send.
         const ownerFetch: typeof fetch = (input, init) =>
-          dispatchForActiveOwner(userId, () => {
+          dispatchForActiveOwner(userId, (deadline) => {
             init?.signal?.throwIfAborted();
             if (
               Date.now() >= leasedAt + CHESS_KEY_LEASE_FENCE_MS ||
               performance.now() - leasedMono >= CHESS_KEY_LEASE_FENCE_MS
             )
               throw new OpenRouterAccountError("unavailable");
-            return fetch(input, init);
+            return fetch(input, {
+              ...init,
+              signal: init?.signal ? AbortSignal.any([init.signal, deadline]) : deadline,
+            });
           });
         info = await fetchOpenRouterKeyInfo(key.apiKey, ownerFetch, AbortSignal.timeout(left));
       } catch (error) {

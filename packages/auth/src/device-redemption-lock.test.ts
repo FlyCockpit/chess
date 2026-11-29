@@ -21,6 +21,9 @@ vi.mock("@cockpit-chess/env/shared", () => ({ env: { DATABASE_POOL_MAX: 3 } }));
 
 const {
   assertDeviceRedemptionLocked,
+  CliCredentialLockBusyError,
+  IMPERSONATED_SESSION,
+  lockCliCredentialsWithin,
   lockedDeviceAuthorization,
   cliCredentialLockKey,
   deviceRedemptionLockHeld,
@@ -271,6 +274,8 @@ describe("browser device approval", () => {
         enabled: true,
         password: { hash: async () => "hash", verify: async () => true },
       },
+      // The admin plugin's field, so a fixture session can be an impersonation.
+      session: { additionalFields: { impersonatedBy: { type: "string", required: false } } },
       plugins: [lockedDeviceAuthorization({})],
     });
     const signed = await instance.api.signInEmail({
@@ -346,6 +351,18 @@ describe("browser device approval", () => {
     expect((await approve()).status).toBe(401);
     expect(data.deviceCode?.[0]?.status).toBe("pending");
   });
+
+  it("names the refusal for an impersonated browser session and never takes the lock", async () => {
+    const { approve, data } = await approvalFixture();
+    const session = data.session?.[0];
+    if (!session) throw new Error("session missing");
+    session.impersonatedBy = "admin-1";
+    const response = await approve();
+    expect(response.status).toBe(401);
+    expect(await response.json()).toMatchObject({ code: IMPERSONATED_SESSION });
+    expect(data.deviceCode?.[0]?.status).toBe("pending");
+    expect(tx.$executeRaw).not.toHaveBeenCalled();
+  });
 });
 
 describe("credential lock before a Serializable snapshot", () => {
@@ -373,5 +390,48 @@ describe("credential lock before a Serializable snapshot", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("bounded credential-lock wait for owner actions", () => {
+  const sql = (call: unknown[]) => (call[0] as TemplateStringsArray).join("?");
+  beforeEach(() => {
+    tx.$queryRaw.mockResolvedValue([{ value: "0" }]);
+  });
+
+  it("bounds only the lock wait, then restores the previous lock_timeout", async () => {
+    tx.$queryRaw.mockResolvedValue([{ value: "10s" }]);
+    await lockCliCredentialsWithin("u1", tx, 3_000);
+    expect((tx.$queryRaw.mock.calls[0] as unknown[]).map(String).join("")).toContain(
+      "current_setting('lock_timeout')",
+    );
+    const calls = tx.$executeRaw.mock.calls;
+    expect(calls).toHaveLength(3);
+    // A stricter inherited timeout wins; otherwise the bound applies.
+    expect(sql(calls[0] ?? [])).toContain("set_config('lock_timeout'");
+    expect(calls[0]?.slice(1)).toEqual(["10s", "10s", "3000 milliseconds", "10s", "3000ms"]);
+    expect(sql(calls[1] ?? [])).toBe("SELECT pg_advisory_xact_lock(hashtext(?))");
+    expect(calls[1]?.[1]).toBe("cli-credentials:u1");
+    expect(sql(calls[2] ?? [])).toBe("SELECT set_config('lock_timeout', ?, true)");
+    expect(calls[2]?.[1]).toBe("10s");
+  });
+
+  it("answers busy when PostgreSQL cancels the wait (55P03)", async () => {
+    const lockTimeout = Object.assign(new Error("Raw query failed. Code: `55P03`"), {
+      code: "P2010",
+      meta: { driverAdapterError: { cause: { code: "55P03" } } },
+    });
+    tx.$executeRaw.mockResolvedValueOnce(1).mockRejectedValueOnce(lockTimeout);
+    await expect(lockCliCredentialsWithin("u1", tx, 3_000)).rejects.toBeInstanceOf(
+      CliCredentialLockBusyError,
+    );
+  });
+
+  it("keeps any other database failure as it was", async () => {
+    const other = Object.assign(new Error("connection lost"), {
+      meta: { driverAdapterError: { cause: { code: "08006" } } },
+    });
+    tx.$executeRaw.mockResolvedValueOnce(1).mockRejectedValueOnce(other);
+    await expect(lockCliCredentialsWithin("u1", tx, 3_000)).rejects.toBe(other);
   });
 });

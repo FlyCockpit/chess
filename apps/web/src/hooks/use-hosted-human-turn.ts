@@ -1,6 +1,7 @@
 import { boardAt, type MatchArchive } from "@cockpit-chess/chess";
 import { skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { isQueryAccessError } from "@/lib/query-access-error";
+import { isBusyError } from "@/utils/friendly-error";
 import { orpc } from "@/utils/orpc";
 import { useNetworkStatus } from "./use-network-status";
 import { useRetryOnReconnect } from "./use-retry-on-reconnect";
@@ -16,6 +17,8 @@ type Submission = {
 /** Only explicit server refusals prove the move did not commit. Transport/5xx
  * errors can happen after commit (including while waking the worker). */
 function refused(error: unknown) {
+  // A busy answer rolled back before reading the turn: certainly not applied.
+  if (isBusyError(error)) return true;
   if (!error || typeof error !== "object" || !("code" in error)) return false;
   return ["BAD_REQUEST", "CONFLICT", "TOO_MANY_REQUESTS"].includes(String(error.code));
 }

@@ -35,7 +35,7 @@ import { fileDropTargetRef } from "@/lib/file-drop-registry";
 import { networkFailureKind } from "@/lib/network-failure";
 import { openRouterMoney } from "@/lib/openrouter-connect";
 import { isQueryAccessError } from "@/lib/query-access-error";
-import { friendly } from "@/utils/friendly-error";
+import { friendly, isBusyError } from "@/utils/friendly-error";
 import { orpc } from "@/utils/orpc";
 import { formatClock, liveClock } from "./clock";
 import { CreateMatchDialog } from "./create-match-dialog";
@@ -750,7 +750,9 @@ function HostedHumanPlay({
         />
         {Boolean(controls.error) && (
           <p className="cc-error" role="alert">
-            {t(controls.phase === "uncertain" ? "human.uncertain" : "human.rejected")}
+            {isBusyError(controls.error)
+              ? friendly(controls.error)
+              : t(controls.phase === "uncertain" ? "human.uncertain" : "human.rejected")}
           </p>
         )}
         <div className="cc-hero-actions mt-4">
@@ -1036,7 +1038,9 @@ function ImportDialog({ onImported }: { onImported: (slug: string) => void }) {
             <p role="alert" className="cc-error">
               {/* Offline the import fails at once (the offline mutation policy, router.tsx)
                   and says so instead of blaming the file. */}
-              {networkFailureKind(mutation.error) ? friendly(mutation.error) : t("lab.importError")}
+              {networkFailureKind(mutation.error) || isBusyError(mutation.error)
+                ? friendly(mutation.error)
+                : t("lab.importError")}
             </p>
           )}
           <DialogFooter className="cc-import-footer">

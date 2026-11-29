@@ -627,6 +627,7 @@
       "active-match": "Ya tienes una partida en cola o en curso. Espera a que termine o detenla y luego empieza otra.",
       "daily-limit": "Ya empezaste el máximo de partidas permitido en 24 horas. Inténtalo mañana.",
       "queue-full": "La cola de partidas del servidor está llena ahora. Inténtalo en unos minutos.",
+      "busy": "Tu cuenta está terminando otra solicitud, como una partida en curso que consulta a su modelo. No se inició nada. Inténtalo de nuevo en unos segundos.",
       "not-connected": "Primero conecta tu cuenta de OpenRouter en Configuración.",
       "user-matches-disabled": "Este servidor no está jugando partidas para usuarios ahora.",
       "hosted-disabled": "Las partidas alojadas están desactivadas en este servidor. Pregunta al operador o juega en el Laboratorio local.",

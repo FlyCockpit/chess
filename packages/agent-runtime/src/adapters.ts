@@ -122,14 +122,19 @@ export interface ModelAdapter {
   modelOptions?: Record<string, unknown>;
 }
 
+/** Abort `request` when either its own signal or the guard's `extra` signal fires. */
+const withExtraSignal = (request: Request, extra: AbortSignal | undefined): Request =>
+  extra ? new Request(request, { signal: AbortSignal.any([request.signal, extra]) }) : request;
+
 /** Final wire boundary: no adapter/cache transform may bypass or follow it. */
 const guardedFetch = (model: AgentModel): typeof fetch => {
   const authorize = model.authorizeRequest;
   if (!authorize) {
     // Keep synchronous hosted guards synchronous, including their thrown refusal.
     return (input, init) => {
-      const send = () => {
+      const send = (signal?: AbortSignal) => {
         model.beforeDispatch?.();
+        if (signal) return globalThis.fetch(withExtraSignal(new Request(input, init), signal));
         return init === undefined ? globalThis.fetch(input) : globalThis.fetch(input, init);
       };
       return model.dispatchGuard ? model.dispatchGuard(send) : send();
@@ -157,14 +162,14 @@ const guardedFetch = (model: AgentModel): typeof fetch => {
       redirect: "error",
       ...(authorized ? { body: authorized.body } : {}),
     });
-    const send = () => {
+    const send = (signal?: AbortSignal) => {
       // Recheck after the durable owner admission's asynchronous lock wait.
       model.beforeDispatch?.();
       request.signal.throwIfAborted();
       authorized?.beforeSend?.();
       request.signal.throwIfAborted();
       // Bun must receive a Request without a second undefined argument.
-      return globalThis.fetch(outbound);
+      return globalThis.fetch(withExtraSignal(outbound, signal));
     };
     const response = await (model.dispatchGuard ? model.dispatchGuard(send) : send());
     if (!authorized?.onUsage) return response;

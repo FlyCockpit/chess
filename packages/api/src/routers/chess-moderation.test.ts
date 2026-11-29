@@ -21,7 +21,8 @@ vi.mock("@cockpit-chess/env/server", () => ({
   env: { BETTER_AUTH_SECRET: "unit-test-only-purpose-separation-key" },
 }));
 vi.mock("@cockpit-chess/auth/device-redemption-lock", () => ({
-  lockCliCredentials: lock,
+  // The bounded owner-action wait (owner-busy.ts): 3 s, then a retryable busy answer.
+  lockCliCredentialsWithin: lock,
   withCliCredentialLockSlot: (run: () => Promise<unknown>) => run(),
 }));
 vi.mock("../lib/procedure-budget", () => ({
@@ -201,7 +202,7 @@ describe("public replay notices", () => {
         code: "UNAUTHORIZED",
       });
     }
-    expect(lock).toHaveBeenCalledWith("user", db);
+    expect(lock).toHaveBeenCalledWith("user", db, 3_000);
     expect(db.chessReplayReport.upsert).not.toHaveBeenCalled();
   });
 
@@ -261,7 +262,7 @@ describe("administrative moderation", () => {
 
   it("commits the uploader statement, version, audit and reviewed reports in one transaction", async () => {
     await client(context("admin")).setHidden(decision);
-    expect(lock).toHaveBeenCalledWith("admin", db);
+    expect(lock).toHaveBeenCalledWith("admin", db, 3_000);
     expect(db.chessMatch.update).toHaveBeenCalledWith({
       where: { id: "match-id" },
       data: {
@@ -313,7 +314,7 @@ describe("administrative moderation", () => {
     ] as never);
     await expect(client(context("admin")).list({})).rejects.toMatchObject({ code: "NOT_FOUND" });
     expect(db.chessMatch.findMany).toHaveBeenCalledOnce();
-    expect(lock).toHaveBeenCalledWith("admin", db);
+    expect(lock).toHaveBeenCalledWith("admin", db, 3_000);
   });
 
   it("unhides with its own recorded reason while preserving uploader publication choice", async () => {

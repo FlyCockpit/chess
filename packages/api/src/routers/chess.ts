@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import { ownerActiveInTransaction } from "@cockpit-chess/auth/account-deletion";
 import {
   lockCliCredentials,
+  lockCliCredentialsWithin,
   withCliCredentialLockSlot,
 } from "@cockpit-chess/auth/device-redemption-lock";
 import {
@@ -65,6 +66,7 @@ import {
   chessTurnSelect,
 } from "../lib/chess-turn";
 import { publicReplayWhere } from "../lib/chess-visibility";
+import { OWNER_ACTION_LOCK_WAIT_MS } from "../lib/owner-busy";
 import { cursorPage, cursorPageInput, pageTake, withCursor } from "../lib/pagination";
 import { createProcedureBudget } from "../lib/procedure-budget";
 import { openOwnerOpenRouterKey, providerKeySecrets } from "../lib/provider-key";
@@ -343,7 +345,9 @@ export type ChessCreateRefusal =
   | "reconnect"
   | "active-match"
   | "daily-limit"
-  | "queue-full";
+  | "queue-full"
+  /** Not from `refuse`: any owner action's busy answer (lib/owner-busy.ts). */
+  | "busy";
 const refuse = (
   code:
     | "SERVICE_UNAVAILABLE"
@@ -436,7 +440,7 @@ async function inspectOwnMatch(slug: string, ownerId: string, sessionId: string)
 async function publishOwnMatch(slug: string, ownerId: string, published: boolean) {
   return withCliCredentialLockSlot(() =>
     prisma.$transaction(async (tx) => {
-      await lockCliCredentials(ownerId, tx);
+      await lockCliCredentialsWithin(ownerId, tx, OWNER_ACTION_LOCK_WAIT_MS);
       if (!(await ownerActiveInTransaction(tx, ownerId))) throw new ORPCError("UNAUTHORIZED");
       const row = await tx.chessMatch.findFirst({ where: { slug, ownerId }, select: ownIdSelect });
       if (!row) throw new ORPCError("NOT_FOUND");
@@ -751,7 +755,10 @@ export const chessRouter = {
       prisma.$transaction(async (tx) => {
         // Reset/delete holds this same per-user lock. A request authorized before
         // revocation must not create new spending after its cancellation sweep.
-        await lockCliCredentials(ownerId, tx);
+        // An in-flight provider request holds it too, until its headers arrive:
+        // a bounded wait answers "busy" (503, retryable) rather than outliving
+        // this transaction's budget.
+        await lockCliCredentialsWithin(ownerId, tx, OWNER_ACTION_LOCK_WAIT_MS);
         const live = await tx.session.findFirst({
           where: { id: context.session.session.id, userId: ownerId, expiresAt: { gt: new Date() } },
           select: { id: true },
@@ -798,7 +805,7 @@ export const chessRouter = {
     await moveBudget(ownerId);
     const accepted = await withCliCredentialLockSlot(() =>
       prisma.$transaction(async (tx) => {
-        await lockCliCredentials(ownerId, tx);
+        await lockCliCredentialsWithin(ownerId, tx, OWNER_ACTION_LOCK_WAIT_MS);
         const live = await tx.session.findFirst({
           where: { id: context.session.session.id, userId: ownerId, expiresAt: { gt: new Date() } },
           select: { id: true },
@@ -920,7 +927,7 @@ export const chessRouter = {
       const importUnderLock = (create: boolean) =>
         withCliCredentialLockSlot(() =>
           prisma.$transaction(async (tx) => {
-            await lockCliCredentials(ownerId, tx);
+            await lockCliCredentialsWithin(ownerId, tx, OWNER_ACTION_LOCK_WAIT_MS);
             if (!(await ownerActiveInTransaction(tx, ownerId))) throw new ORPCError("UNAUTHORIZED");
             const existing = await tx.chessMatch.findFirst({
               where: { slug },

@@ -1,6 +1,7 @@
 /** Actual PostgreSQL access-fence races; only the owned disposable harness calls this. */
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { createServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 
 function deferred() {
@@ -16,7 +17,12 @@ export async function accountDeletionCheck() {
   const [
     { default: prisma },
     { requestAccountDeletion },
-    { isOwnerActive, dispatchForActiveOwner },
+    {
+      isOwnerActive,
+      dispatchForActiveOwner,
+      PROVIDER_HEADER_TIMEOUT_MS,
+      ProviderHeaderTimeoutError,
+    },
     runners,
     locks,
     { passwordWriteLockKey },
@@ -320,6 +326,143 @@ export async function accountDeletionCheck() {
       }),
     );
     assert.equal(invoked, false);
+
+    // A provider that withholds response headers (actual local HTTP server).
+    // Deletion still cannot overtake the admitted request, but waits only
+    // until the header deadline: the request is aborted before the tombstone
+    // commits, and a later dispatch never reaches the provider.
+    {
+      const withholding = await fixture();
+      const arrived = deferred();
+      const lateArrived = deferred();
+      const closed = deferred();
+      let hits = 0;
+      const server = createServer((request) => {
+        hits++;
+        if (hits === 1) request.socket.once("close", () => closed.resolve());
+        (hits === 1 ? arrived : lateArrived).resolve();
+      });
+      // The tombstone's deletionRequestedAt is taken inside the deletion's own
+      // snapshot transaction, after it acquired the owner's CLI lock (lib/
+      // account-deletion.ts). Same process, same clock: if it is not earlier
+      // than the abort, deletion could not have overtaken the admitted request.
+      const tombstoneAt = async (userId) =>
+        (
+          await prisma.user.findUniqueOrThrow({
+            where: { id: userId },
+            select: { deletionRequestedAt: true },
+          })
+        ).deletionRequestedAt?.getTime();
+      const bounded = (promise, label, ms) =>
+        Promise.race([
+          promise,
+          delay(ms).then(() => {
+            throw new Error(`Timed out: ${label}`);
+          }),
+        ]);
+      await new Promise((ready) => server.listen(0, "127.0.0.1", ready));
+      const url = `http://127.0.0.1:${server.address().port}/v1/chat/completions`;
+      try {
+        let abortedAt;
+        let abortedWall;
+        const dispatchStarted = performance.now();
+        const stalling = settle(
+          dispatchForActiveOwner(withholding.user.id, (signal) => {
+            signal.addEventListener("abort", () => {
+              abortedAt = performance.now();
+              abortedWall = Date.now();
+            });
+            return fetch(url, { method: "POST", body: "{}", signal });
+          }),
+        );
+        await arrived.promise;
+        const erasing = settle(deletion(withholding));
+        await untilWaiting();
+        assert.equal(await isOwnerActive(withholding.user.id), true);
+        const stalled = await stalling;
+        assert.ok(stalled.error instanceof ProviderHeaderTimeoutError);
+        const held = abortedAt - dispatchStarted;
+        assert.ok(held >= PROVIDER_HEADER_TIMEOUT_MS - 250 && held < 25_000, `held ${held} ms`);
+        assert.equal((await erasing).value.complete, false);
+        assert.ok(
+          (await tombstoneAt(withholding.user.id)) >= abortedWall,
+          "deletion took the lock only after the abort",
+        );
+        assert.equal(await isOwnerActive(withholding.user.id), false);
+        await Promise.race([
+          closed.promise,
+          delay(5_000).then(() => {
+            throw new Error("The aborted provider connection stayed open");
+          }),
+        ]);
+        await assert.rejects(
+          dispatchForActiveOwner(withholding.user.id, (signal) => fetch(url, { signal })),
+          /no longer active/,
+        );
+        assert.equal(hits, 1);
+
+        // Late admission: the owner's lock was busy for most of the admission
+        // budget. The header wait ends with the transaction's lifetime (28 s
+        // after admission began), never a fresh 15 s, so a Prisma rollback can
+        // never release the lock while the admitted request still waits.
+        const late = await fixture();
+        const lateBlocker = await beginLock(locks.cliCredentialLockKey(late.user.id));
+        try {
+          let lateAbortedAt;
+          let lateAbortedWall;
+          const lateStarted = performance.now();
+          const lateDispatch = settle(
+            dispatchForActiveOwner(late.user.id, (signal) => {
+              signal.addEventListener("abort", () => {
+                lateAbortedAt = performance.now();
+                lateAbortedWall = Date.now();
+              });
+              return fetch(url, { method: "POST", body: "{}", signal });
+            }),
+          );
+          await untilWaiting();
+          // Hold the lock until 16 s into admission (9 s short of its 25 s cutoff):
+          // the old fresh 15 s timer would then run to 31 s, past the 30 s rollback.
+          await delay(Math.max(0, lateStarted + 16_000 - performance.now()));
+          await lateBlocker.query("ROLLBACK");
+          // The late request is admitted; a deletion now queues behind it.
+          await bounded(
+            Promise.race([
+              lateArrived.promise,
+              lateDispatch.then((outcome) => {
+                throw new Error(`late admission never reached the provider: ${outcome.error}`);
+              }),
+            ]),
+            "late admitted request",
+            8_000,
+          );
+          const lateErasing = settle(deletion(late));
+          await untilWaiting();
+          assert.equal(await isOwnerActive(late.user.id), true);
+          const lateOutcome = await lateDispatch;
+          assert.ok(
+            lateOutcome.error instanceof ProviderHeaderTimeoutError,
+            `late admission ended by its header deadline, not a rollback: ${lateOutcome.error}`,
+          );
+          const lateHeld = lateAbortedAt - lateStarted;
+          // About 28 s after admission began; the old timer would abort at 31 s or later.
+          assert.ok(lateHeld >= 27_500 && lateHeld < 30_000, `late admission held ${lateHeld} ms`);
+          assert.equal((await lateErasing).value.complete, false);
+          assert.ok(
+            (await tombstoneAt(late.user.id)) >= lateAbortedWall,
+            "late deletion took the lock only after the abort",
+          );
+          assert.equal(await isOwnerActive(late.user.id), false);
+          assert.equal(hits, 2);
+        } finally {
+          await lateBlocker.query("ROLLBACK").catch(() => {});
+          await lateBlocker.end();
+        }
+      } finally {
+        server.closeAllConnections();
+        await new Promise((done) => server.close(done));
+      }
+    }
 
     // Recovery/password-write serialization: deletion cannot overtake an
     // already-held password lock, and a later reset sees its tombstone.

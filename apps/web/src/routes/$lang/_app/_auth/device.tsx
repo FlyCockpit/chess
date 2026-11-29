@@ -16,6 +16,7 @@ import { z } from "zod";
 
 import { PageShell } from "@/components/page-shell";
 import { authClient } from "@/lib/auth-client";
+import { type DeviceErrorKind, deviceErrorKind } from "@/lib/device-approval-error";
 
 /**
  * /$lang/device — approve a `cockpit-chess login` request (RFC 8628 device flow).
@@ -43,24 +44,7 @@ type Phase =
   | { kind: "approved" }
   | { kind: "denied" };
 
-type DeviceErrorKind = "invalid" | "expired" | "alreadyProcessed" | "failed";
-
 const codeSchema = z.object({ userCode: z.string().trim().min(1).max(64) });
-
-/** Map Better-Auth's RFC 8628 error body (`{ error: "expired_token" }`) to page copy. */
-function deviceErrorKind(error: unknown): DeviceErrorKind {
-  const code =
-    error && typeof error === "object" && "error" in error
-      ? (error as { error?: unknown }).error
-      : undefined;
-  if (code === "expired_token") return "expired";
-  if (code === "invalid_request") return "invalid";
-  const status =
-    error && typeof error === "object" && "status" in error
-      ? (error as { status?: unknown }).status
-      : undefined;
-  return status === 400 ? "invalid" : "failed";
-}
 
 function DevicePage() {
   const { t } = useTranslation(["auth", "common"]);
@@ -264,7 +248,10 @@ function DeviceError({ kind }: { kind: DeviceErrorKind }) {
       role="alert"
       className="rounded-md border border-destructive/30 bg-destructive/5 p-3 text-sm text-destructive"
     >
-      {kind === "invalid" || kind === "failed" ? (
+      {kind === "invalid" ||
+      kind === "failed" ||
+      kind === "impersonating" ||
+      kind === "sessionEnded" ? (
         t(`auth:device.${kind}`)
       ) : (
         <Trans i18nKey={`device.${kind}`} ns="auth" t={t} components={[<code key="0" />]} />

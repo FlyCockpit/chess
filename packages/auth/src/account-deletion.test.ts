@@ -7,7 +7,12 @@ const db = vi.hoisted(() => ({
 }));
 vi.mock("@cockpit-chess/db", () => ({ default: db }));
 vi.mock("@cockpit-chess/env/shared", () => ({ env: { DATABASE_POOL_MAX: 3 } }));
-const { dispatchForActiveOwner, isOwnerActive } = await import("./account-deletion");
+const {
+  dispatchForActiveOwner,
+  isOwnerActive,
+  PROVIDER_HEADER_TIMEOUT_MS,
+  ProviderHeaderTimeoutError,
+} = await import("./account-deletion");
 const { isAccountDeletionPending } = await import("./account-state");
 
 beforeEach(() => {
@@ -179,5 +184,98 @@ describe("actual provider dispatch fence", () => {
     const dispatch = vi.fn(async () => new Response());
     await expect(dispatchForActiveOwner("u1", dispatch)).rejects.toThrow("storage unavailable");
     expect(dispatch).not.toHaveBeenCalled();
+  });
+});
+
+describe("provider response-header deadline", () => {
+  it("aborts a request whose headers are overdue and releases the admission", async () => {
+    vi.useFakeTimers();
+    try {
+      let seen: AbortSignal | undefined;
+      // A provider that accepts the request and never answers, honoring the signal.
+      const dispatch = vi.fn(
+        (signal: AbortSignal) =>
+          new Promise<Response>((_, reject) => {
+            seen = signal;
+            signal.addEventListener("abort", () => reject(signal.reason));
+          }),
+      );
+      const outcome = dispatchForActiveOwner("u1", dispatch).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(PROVIDER_HEADER_TIMEOUT_MS - 1);
+      expect(seen?.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      const error = await outcome;
+      expect(error).toBeInstanceOf(ProviderHeaderTimeoutError);
+      // A gateway timeout: transient, so the runtime retries it like other provider failures.
+      expect(error).toMatchObject({ status: 504, code: "provider_header_timeout" });
+      expect(seen?.aborted).toBe(true);
+      expect(seen?.reason).toBe(error);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("stops waiting at the deadline even if dispatch ignores the signal", async () => {
+    vi.useFakeTimers();
+    try {
+      const outcome = dispatchForActiveOwner("u1", () => new Promise<Response>(() => {})).catch(
+        (error: unknown) => error,
+      );
+      await vi.advanceTimersByTimeAsync(PROVIDER_HEADER_TIMEOUT_MS);
+      expect(await outcome).toBeInstanceOf(ProviderHeaderTimeoutError);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("never aborts the body once headers arrived in time", async () => {
+    vi.useFakeTimers();
+    try {
+      let seen: AbortSignal | undefined;
+      const response = new Response("streaming body");
+      const result = await dispatchForActiveOwner("u1", async (signal) => {
+        seen = signal;
+        return response;
+      });
+      expect(result).toBe(response);
+      await vi.advanceTimersByTimeAsync(PROVIDER_HEADER_TIMEOUT_MS * 2);
+      expect(seen?.aborted).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("gives a late admission only what is left of the transaction, never a fresh deadline", async () => {
+    vi.useFakeTimers();
+    try {
+      // The credential lock took 20 s: headers must arrive before 28 s, not 35 s.
+      const start = performance.now();
+      db.$executeRaw.mockImplementation(async (strings: TemplateStringsArray) => {
+        if (strings.join("?").includes("pg_advisory_xact_lock"))
+          await new Promise((done) => setTimeout(done, 20_000));
+        return 0;
+      });
+      let abortedAt: number | undefined;
+      const outcome = dispatchForActiveOwner(
+        "u1",
+        (signal) =>
+          new Promise<Response>((_, reject) => {
+            signal.addEventListener("abort", () => {
+              abortedAt = performance.now() - start;
+              reject(signal.reason);
+            });
+          }),
+      ).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(await outcome).toBeInstanceOf(ProviderHeaderTimeoutError);
+      expect(abortedAt).toBeGreaterThanOrEqual(27_900);
+      expect(abortedAt).toBeLessThanOrEqual(28_100);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the deadline well under the admission transaction budget", () => {
+    expect(PROVIDER_HEADER_TIMEOUT_MS).toBeLessThanOrEqual(15_000);
   });
 });

@@ -11,6 +11,7 @@ const {
   authRequestFailure,
   codeFailureMessage,
   friendly,
+  isBusyError,
   isCodeRejection,
   isCredentialRejection,
   signInFailureMessage,
@@ -171,5 +172,26 @@ describe("codeFailureMessage: the 2FA verify toast", () => {
     expect(codeFailureMessage({ status: 429, code: "TOO_MANY_REQUESTS" }, WRONG)).toBe(
       "errors:rateLimited",
     );
+  });
+});
+
+describe("friendly: a busy account says to retry, not that the server failed", () => {
+  const busy = {
+    status: 503,
+    code: "SERVICE_UNAVAILABLE",
+    data: { reason: "busy", retryAfterSeconds: 2 },
+  };
+  it("maps the retryable busy 503 over a context fallback", () => {
+    online();
+    expect(isBusyError(busy)).toBe(true);
+    expect(friendly(busy, "Couldn't save.")).toBe("errors:busy");
+  });
+  it("leaves other 503s on the server-error copy", () => {
+    online();
+    const other = { status: 503, code: "SERVICE_UNAVAILABLE", data: { reason: "hosted-disabled" } };
+    expect(isBusyError(other)).toBe(false);
+    expect(isBusyError({ status: 503, code: "SERVICE_UNAVAILABLE" })).toBe(false);
+    expect(isBusyError(null)).toBe(false);
+    expect(friendly(other)).toBe("errors:serverError");
   });
 });

@@ -16,6 +16,7 @@
   "rateLimitedWithSeconds": "Too many attempts. Try again in {{seconds}} seconds.",
   "rootError": "This page didn't load. Try again, or reload.",
   "serverError": "Something didn't work on our end. Try again in a moment.",
+  "busy": "Your account is finishing another request. Try again in a few seconds.",
   "sessionEnded": "Your session has ended. Sign in again.",
   "offline": "You're offline. Check your connection.",
   "unreachable": "Couldn't reach the server. Check your connection and try again.",

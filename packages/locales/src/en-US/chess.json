@@ -627,6 +627,7 @@
       "active-match": "You already have a match queued or running. Wait for it to finish or stop it, then start another.",
       "daily-limit": "You've started the most matches allowed in 24 hours. Try again tomorrow.",
       "queue-full": "The server's match queue is full right now. Try again in a few minutes.",
+      "busy": "Your account is finishing another request, such as a running match contacting its model. Nothing was started. Try again in a few seconds.",
       "not-connected": "Connect your OpenRouter account in Settings first.",
       "user-matches-disabled": "This server doesn't run matches for users right now.",
       "hosted-disabled": "Hosted matches are off on this server. Ask the operator, or run the game in the Local lab.",

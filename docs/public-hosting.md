@@ -393,7 +393,7 @@ still restricted. If that machine cannot meet limits, choose and record a lower
 rate budget to conceal capacity or multiply worker replicas without measuring
 the aggregate. The server has a 10-connection DB pool and the worker 34 (slots
 + 2, because each model request holds a connection until its response headers
-arrive). Memory limits are 1536M (server, external worker mode) and 2048M
+arrive, at most 15 s). Memory limits are 1536M (server, external worker mode) and 2048M
 (worker: 768 MB default heap, Node and two engines). Raise slots, heap, limit and
 pool together ([sizing](./deployment.md#sizing-hosted-chess)).
 

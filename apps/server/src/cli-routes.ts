@@ -1,10 +1,11 @@
-import { createContext } from "@cockpit-chess/api/context";
+import { type Context as ApiContext, createContext } from "@cockpit-chess/api/context";
 import { verifyCliInstallToken } from "@cockpit-chess/api/lib/cli-install-token";
 import {
   CliReleaseUnavailableError,
   isCliReleaseConfigured,
   resolveCliAssetUrl,
 } from "@cockpit-chess/api/lib/cli-release";
+import { retryableBusyInterceptor } from "@cockpit-chess/api/lib/owner-busy";
 import { cliRouter } from "@cockpit-chess/api/routers/cli";
 import type { Session } from "@cockpit-chess/auth";
 import { isOwnerActive } from "@cockpit-chess/auth/account-deletion";
@@ -17,6 +18,7 @@ import {
 import { env } from "@cockpit-chess/env/server";
 import { onError } from "@orpc/server";
 import { RPCHandler } from "@orpc/server/fetch";
+import { ResponseHeadersPlugin } from "@orpc/server/plugins";
 import type { Context, Env, Hono } from "hono";
 import {
   expiredInstallPowerShellScript,
@@ -80,7 +82,10 @@ export function mountCliRoutes<E extends Env & CliEnv>(
   // (cli-session.ts), so there is no ambient credential to forge, and the CLI
   // makes one call at a time.
   const cliRpcHandler = new RPCHandler(cliRouter, {
+    // Busy owner locks answer 503 + Retry-After, never 500 (lib/owner-busy.ts).
+    plugins: [new ResponseHeadersPlugin<ApiContext>()],
     interceptors: [onError(options.onOrpcError)],
+    clientInterceptors: [retryableBusyInterceptor],
   });
 
   // IP-keyed first, so an invalid-token flood is throttled before each token

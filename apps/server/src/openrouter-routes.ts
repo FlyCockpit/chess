@@ -251,7 +251,12 @@ export function mountOpenRouterRoutes<E extends Env>(
     // request is admitted under the same owner lock as the deletion tombstone.
     // Saving below takes its own short lock after these network guards release.
     const ownerFetch: typeof fetch = (input, init) =>
-      dispatchForActiveOwner(session.user.id, () => fetcher(input, init));
+      dispatchForActiveOwner(session.user.id, (deadline) =>
+        fetcher(input, {
+          ...init,
+          signal: init?.signal ? AbortSignal.any([init.signal, deadline]) : deadline,
+        }),
+      );
     try {
       const key = await exchangeOpenRouterCode(code, stored.verifier, ownerFetch);
       let info: Awaited<ReturnType<typeof fetchOpenRouterKeyInfo>>;

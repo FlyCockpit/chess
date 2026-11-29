@@ -51,6 +51,7 @@ vi.mock("@cockpit-chess/auth/password-pepper-store", () => ({
 }));
 vi.mock("@cockpit-chess/auth/device-redemption-lock", () => ({
   withDeviceRedemptionLock: state.withDeviceRedemptionLock,
+  CliCredentialLockBusyError: class CliCredentialLockBusyError extends Error {},
 }));
 vi.mock("@cockpit-chess/auth/password-sign-in-fence", () => ({
   withPasswordSignInFence: state.withPasswordSignInFence,
@@ -389,6 +390,35 @@ describe("cookie RPC batches", () => {
         expect.objectContaining({ status: 403 }),
       ]);
       expect(state.mutate).not.toHaveBeenCalled();
+    },
+  );
+});
+
+describe("busy owner actions", () => {
+  it.each(["/rpc", "/api-reference"])(
+    "%s answers a bounded owner-lock wait that ran out with 503 busy and Retry-After, never 500",
+    async (prefix) => {
+      vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      const { CliCredentialLockBusyError } = await import(
+        "@cockpit-chess/auth/device-redemption-lock"
+      );
+      state.mutate.mockImplementationOnce(() => {
+        throw Object.assign(new CliCredentialLockBusyError(), { message: "lock-detail-sentinel" });
+      });
+      const res = await request(`${prefix}/mutate`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          cookie: "better-auth.session_token=test-session",
+          "x-csrf-token": "orpc",
+        },
+        body: JSON.stringify(prefix === "/rpc" ? { json: { published: true } } : {}),
+      });
+      expect(res.status).toBe(503);
+      expect(res.headers.get("retry-after")).toBe("2");
+      const body = await res.json();
+      expect(JSON.stringify(body)).toContain('"reason":"busy"');
+      expect(JSON.stringify(body)).not.toContain("lock-detail-sentinel");
     },
   );
 });

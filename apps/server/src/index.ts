@@ -3,7 +3,12 @@
 import "@cockpit-chess/env/load-dotenv";
 
 import { createHash } from "node:crypto";
-import { type CredentialKind, createContext } from "@cockpit-chess/api/context";
+import {
+  type Context as ApiContext,
+  type CredentialKind,
+  createContext,
+} from "@cockpit-chess/api/context";
+import { retryableBusyInterceptor } from "@cockpit-chess/api/lib/owner-busy";
 import { appRouter } from "@cockpit-chess/api/routers/index";
 import { auth, passwordPepper, type Session } from "@cockpit-chess/auth";
 import { isOwnerActive } from "@cockpit-chess/auth/account-deletion";
@@ -25,7 +30,11 @@ import { OpenAPIHandler } from "@orpc/openapi/fetch";
 import { OpenAPIReferencePlugin } from "@orpc/openapi/plugins";
 import { ORPCError, onError } from "@orpc/server";
 import { RPCHandler } from "@orpc/server/fetch";
-import { BatchHandlerPlugin, SimpleCsrfProtectionHandlerPlugin } from "@orpc/server/plugins";
+import {
+  BatchHandlerPlugin,
+  ResponseHeadersPlugin,
+  SimpleCsrfProtectionHandlerPlugin,
+} from "@orpc/server/plugins";
 import { ZodToJsonSchemaConverter } from "@orpc/zod/zod4";
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
@@ -569,6 +578,10 @@ mountAccountExportRoutes(app, {
 // it, a same-site sibling origin can submit cookie-authenticated multipart
 // mutations even when CORS_ORIGIN is unset. CLI bearer routes stay separate.
 const csrfPlugins = [new SimpleCsrfProtectionHandlerPlugin()];
+// An owner action whose bounded credential-lock wait ran out (before doing
+// anything) answers 503 + Retry-After, never 500. Other errors, including an
+// expired transaction, keep their own answer. See packages/api/src/lib/owner-busy.ts.
+const busyPlugins = [new ResponseHeadersPlugin<ApiContext>()];
 
 export const apiHandler = new OpenAPIHandler(appRouter, {
   plugins: [
@@ -576,8 +589,10 @@ export const apiHandler = new OpenAPIHandler(appRouter, {
       schemaConverters: [new ZodToJsonSchemaConverter()],
     }),
     ...csrfPlugins,
+    ...busyPlugins,
   ],
   interceptors: [onError(logOrpcError)],
+  clientInterceptors: [retryableBusyInterceptor],
 });
 
 // `BatchHandlerPlugin` matches the client's `BatchLinkPlugin` (see
@@ -592,8 +607,13 @@ export const apiHandler = new OpenAPIHandler(appRouter, {
 // 413 is a *procedure count* limit, not `bodyLimit` and not a proxy payload
 // limit. See `packages/config/src/orpc-batch.ts`.
 export const rpcHandler = new RPCHandler(appRouter, {
-  plugins: [new BatchHandlerPlugin({ maxSize: ORPC_BATCH_MAX_SIZE }), ...csrfPlugins],
+  plugins: [
+    new BatchHandlerPlugin({ maxSize: ORPC_BATCH_MAX_SIZE }),
+    ...csrfPlugins,
+    ...busyPlugins,
+  ],
   interceptors: [onError(logOrpcError)],
+  clientInterceptors: [retryableBusyInterceptor],
 });
 
 app.use("/*", async (c, next) => {

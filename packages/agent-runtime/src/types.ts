@@ -109,8 +109,12 @@ export interface AgentModel {
         onUsage?: (usage: unknown) => Promise<void>;
       }
   >;
-  /** Durable per-request admission, including every transport retry/fallback. */
-  dispatchGuard?: (dispatch: () => Promise<Response>) => Promise<Response>;
+  /**
+   * Durable per-request admission, including every transport retry/fallback.
+   * The guard may pass `dispatch` a signal (a response-header deadline); the
+   * request is aborted when it fires, in addition to the request's own signal.
+   */
+  dispatchGuard?: (dispatch: (signal?: AbortSignal) => Promise<Response>) => Promise<Response>;
 }
 
 export interface AgentTool<TSchema extends z.ZodType = z.ZodType> {

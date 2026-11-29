@@ -1,7 +1,8 @@
 /**
  * C1b PostgreSQL/Valkey integration, owned by the runtime-services child only.
  * node scripts/test-runtime-operations.mjs --disposable-services --chess-human-only
- * Included in the full disposable runtime gate. No import-time IO or real HTTP.
+ * Included in the full disposable runtime gate. No import-time IO or real HTTP
+ * (the fake fetch below also plays a provider that withholds response headers).
  */
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
@@ -30,6 +31,7 @@ export async function chessHumanCheck() {
     ],
   };
   let httpAllowed = true;
+  const stalled = { received: Promise.withResolvers(), abortedAt: undefined };
   const requests = [];
   const replies = [];
   const unexpectedRequests = [];
@@ -44,6 +46,18 @@ export async function chessHumanCheck() {
       throw new Error("Unexpected HTTP in disposable human fixture");
     }
     if (url.pathname === "/api/v1/models") return Response.json(catalog);
+    if (url.pathname === "/api/v1/stalled-headers") {
+      // A provider that accepts the request and never sends response headers.
+      stalled.received.resolve();
+      return new Promise((_, reject) => {
+        const signal = init?.signal;
+        if (!signal) return;
+        signal.addEventListener("abort", () => {
+          stalled.abortedAt = performance.now();
+          reject(signal.reason);
+        });
+      });
+    }
     if (url.pathname !== "/api/v1/chat/completions" || !replies.length) {
       unexpectedRequests.push(request);
       throw new Error("No synthetic provider response was scheduled");
@@ -740,6 +754,73 @@ export async function chessHumanCheck() {
         assert.equal(requests.length, before);
       }
     }
+    // Stalled provider headers: an admitted request keeps the owner's credential
+    // lock only until the header deadline. A same-owner create meanwhile answers
+    // a prompt retryable 503 (never 500) and the same request succeeds after.
+    const [deadlines, busy, locks] = await Promise.all([
+      import("../packages/auth/src/account-deletion.ts"),
+      import("../packages/api/src/lib/owner-busy.ts"),
+      import("../packages/auth/src/device-redemption-lock.ts"),
+    ]);
+    const waitingOwner = await person();
+    const busyApi = orpc.createRouterClient(router.chessRouter, {
+      context: waitingOwner.context,
+      interceptors: [busy.retryableBusyInterceptor],
+    });
+    const lockFree = async () => {
+      await observer.query("BEGIN");
+      try {
+        const result = await observer.query(
+          "SELECT pg_try_advisory_xact_lock(hashtext($1)) AS ok",
+          [locks.cliCredentialLockKey(waitingOwner.id)],
+        );
+        return result.rows[0].ok;
+      } finally {
+        await observer.query("ROLLBACK");
+      }
+    };
+    const dispatchStarted = performance.now();
+    const dispatching = deadlines
+      .dispatchForActiveOwner(waitingOwner.id, (signal) =>
+        fetch("https://openrouter.example.test/api/v1/stalled-headers", {
+          method: "POST",
+          body: "{}",
+          signal,
+        }),
+      )
+      .then(
+        (value) => ({ value }),
+        (error) => ({ error }),
+      );
+    await stalled.received.promise;
+    assert.equal(await lockFree(), false, "the admitted request holds the owner lock");
+    const waitingInput = config();
+    const busyStarted = performance.now();
+    await assert.rejects(busyApi.create(waitingInput), (error) => {
+      assert.equal(error.code, "SERVICE_UNAVAILABLE");
+      assert.equal(error.status, 503);
+      assert.equal(error.data?.reason, "busy");
+      assert.equal(error.data?.retryAfterSeconds, busy.BUSY_RETRY_AFTER_SECONDS);
+      return true;
+    });
+    const busyWait = performance.now() - busyStarted;
+    assert.ok(busyWait >= busy.OWNER_ACTION_LOCK_WAIT_MS - 250, `busy after ${busyWait} ms`);
+    assert.ok(busyWait < 5_000, `busy answered within the transaction budget (${busyWait} ms)`);
+    assert.equal(await prisma.chessMatch.count({ where: { ownerId: waitingOwner.id } }), 0);
+    const stalledOutcome = await dispatching;
+    assert.ok(stalledOutcome.error instanceof deadlines.ProviderHeaderTimeoutError);
+    const held = stalled.abortedAt - dispatchStarted;
+    assert.ok(held >= deadlines.PROVIDER_HEADER_TIMEOUT_MS - 250, `aborted after ${held} ms`);
+    assert.ok(held < 25_000, `aborted inside the admission budget (${held} ms)`);
+    assert.equal(await lockFree(), true, "the aborted admission released the owner lock");
+    const retried = await busyApi.create(waitingInput);
+    const retriedRow = await prisma.chessMatch.findUniqueOrThrow({ where: { slug: retried.slug } });
+    matches.add(retriedRow.id);
+    assert.equal(retriedRow.status, "queued");
+    console.log(
+      "chess-human: stalled provider headers abort at the deadline; same-owner create answers 503 busy, then succeeds",
+    );
+
     assert.deepEqual(unexpectedRequests, []);
     assert.equal(replies.length, 0);
     console.log("chess-human: C1b disposable PostgreSQL/Valkey checks passed");

@@ -17,6 +17,9 @@
     "./routers/cli": {
       "default": "./src/routers/cli.ts"
     },
+    "./lib/owner-busy": {
+      "default": "./src/lib/owner-busy.ts"
+    },
     "./lib/slug": {
       "default": "./src/lib/slug.ts"
     },

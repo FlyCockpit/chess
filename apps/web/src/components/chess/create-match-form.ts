@@ -128,6 +128,8 @@ export const CREATE_REFUSALS = [
   "active-match",
   "daily-limit",
   "queue-full",
+  // Any owner action: the account's credential lock stayed busy (owner-busy.ts).
+  "busy",
 ] as const;
 export type CreateRefusal = (typeof CREATE_REFUSALS)[number];
 /** The refusal a failed create carries, when it is one the form explains. */

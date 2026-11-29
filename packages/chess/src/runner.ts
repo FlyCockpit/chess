@@ -387,7 +387,7 @@ export interface ProviderCredentials {
   dataCollection?: "deny";
   /** Local durable spend authority at the actual HTTP seam, including each retry. */
   authorizeRequest?: AgentModel["authorizeRequest"];
-  dispatchGuard?: (dispatch: () => Promise<Response>) => Promise<Response>;
+  dispatchGuard?: (dispatch: (signal?: AbortSignal) => Promise<Response>) => Promise<Response>;
   /** Conservative price quotes, integer microdollars per million tokens. */
   inputMicrosPerMillion: number;
   outputMicrosPerMillion: number;

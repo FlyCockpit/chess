@@ -45,6 +45,9 @@ export function friendly(error: unknown, fallback?: string): string {
   if (e.code === "BAD_REQUEST" || e.status === 400) {
     return i18n.t("errors:badRequest");
   }
+  if (isBusy(e)) {
+    return i18n.t("errors:busy");
+  }
   if (e.code === "INTERNAL_SERVER_ERROR" || (typeof e.status === "number" && e.status >= 500)) {
     return fallback ?? i18n.t("errors:serverError");
   }
@@ -133,6 +136,26 @@ type ErrorShape = {
 function asErrorShape(error: unknown): ErrorShape | null {
   if (!error || typeof error !== "object") return null;
   return error as ErrorShape;
+}
+
+/**
+ * The server's retryable "account busy" 503 (packages/api/src/lib/owner-busy.ts):
+ * nothing was changed, and sending the same action again shortly is safe.
+ */
+export function isBusyError(error: unknown): boolean {
+  const e = asErrorShape(error);
+  return !!e && isBusy(e);
+}
+
+function isBusy(e: ErrorShape): boolean {
+  const data = e.data;
+  return (
+    e.code === "SERVICE_UNAVAILABLE" &&
+    !!data &&
+    typeof data === "object" &&
+    "reason" in data &&
+    data.reason === "busy"
+  );
 }
 
 function readRetryAfter(source: unknown): unknown {

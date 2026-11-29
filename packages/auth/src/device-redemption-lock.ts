@@ -40,6 +40,60 @@ export function lockCliCredentials(
   return db.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${cliCredentialLockKey(userId)}))`;
 }
 
+/**
+ * The owner's CLI-credential lock stayed busy for the whole bounded wait of
+ * {@link lockCliCredentialsWithin}. Nothing was done; the action may simply be
+ * sent again (the API answers 503 with Retry-After).
+ */
+export class CliCredentialLockBusyError extends Error {
+  constructor() {
+    super("The account is finishing another request; retry shortly.");
+    this.name = "CliCredentialLockBusyError";
+  }
+}
+
+/** PostgreSQL `lock_not_available` (55P03): `lock_timeout` cancelled the wait. */
+function isLockTimeout(error: unknown): boolean {
+  const meta =
+    error && typeof error === "object" && "meta" in error
+      ? (error as { meta?: { driverAdapterError?: { cause?: { code?: unknown } } } }).meta
+      : undefined;
+  return meta?.driverAdapterError?.cause?.code === "55P03";
+}
+
+/**
+ * {@link lockCliCredentials} for a user-facing action whose transaction keeps
+ * Prisma's short default budget: wait at most `waitMs` (PostgreSQL
+ * `lock_timeout`, transaction-local; a stricter inherited `lock_timeout` is
+ * kept), then throw {@link CliCredentialLockBusyError} instead of outliving the
+ * transaction (which surfaces as an internal error only after the holder
+ * finishes). Call it before the transaction has any effect: the busy answer
+ * promises nothing was done. Any holder (a provider request awaiting headers,
+ * a revocation) keeps its lock; the caller's transaction rolls back. The
+ * previous `lock_timeout` is restored once the lock is held.
+ */
+export async function lockCliCredentialsWithin(
+  userId: string,
+  tx: Pick<Prisma.TransactionClient, "$executeRaw" | "$queryRaw">,
+  waitMs: number,
+): Promise<void> {
+  const [setting] = await tx.$queryRaw<{ value: string }[]>`
+    SELECT current_setting('lock_timeout') AS value`;
+  const previous = setting?.value ?? "0";
+  const bound = Math.max(1, Math.floor(waitMs));
+  await tx.$executeRaw`SELECT set_config('lock_timeout',
+    CASE WHEN ${previous}::interval > interval '0'
+          AND ${previous}::interval <= ${`${bound} milliseconds`}::interval
+         THEN ${previous} ELSE ${`${bound}ms`} END, true)`;
+  try {
+    await lockCliCredentials(userId, tx);
+  } catch (error) {
+    if (isLockTimeout(error)) throw new CliCredentialLockBusyError();
+    throw error;
+  }
+  await tx.$executeRaw`SELECT set_config('lock_timeout', ${previous}, true)`;
+}
+
 /** The lock a redemption holds; `held` turns false the moment it is released. */
 type HeldLock = { userId: string; held: boolean; expiresAt: number };
 const heldFor = new AsyncLocalStorage<HeldLock>();
@@ -299,6 +353,9 @@ export async function removeDeviceSessionIfUnlocked(session: {
   );
 }
 
+/** `code` of the 401 an impersonated session gets from device approval. */
+export const IMPERSONATED_SESSION = "IMPERSONATED_SESSION";
+
 /** Fence browser approval as well as redemption; preserve the pinned endpoint's validation. */
 export function lockedDeviceAuthorization(
   options: Parameters<typeof deviceAuthorization<undefined>>[0],
@@ -314,7 +371,13 @@ export function lockedDeviceAuthorization(
         // An impersonated session never approves: the device session it would
         // mint carries no `impersonatedBy` and would outlive the impersonation.
         // The locked re-check in mintCliCredentialForSession enforces the same.
-        if (!session || session.session.impersonatedBy) throw new APIError("UNAUTHORIZED");
+        if (!session) throw new APIError("UNAUTHORIZED");
+        // Named, so the approval page can say why (and that it is not a network fault).
+        if (session.session.impersonatedBy)
+          throw new APIError("UNAUTHORIZED", {
+            code: IMPERSONATED_SESSION,
+            message: "Approval isn't available while impersonating; stop impersonating first.",
+          });
         try {
           // Approval authorizes a future credential: reuse this app's existing
           // mint fence instead of adding a second implementation of the lock.

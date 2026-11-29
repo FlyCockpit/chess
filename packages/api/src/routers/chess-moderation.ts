@@ -2,7 +2,7 @@ import { createHmac } from "node:crypto";
 import { isIP } from "node:net";
 import { ownerActiveInTransaction } from "@cockpit-chess/auth/account-deletion";
 import {
-  lockCliCredentials,
+  lockCliCredentialsWithin,
   withCliCredentialLockSlot,
 } from "@cockpit-chess/auth/device-redemption-lock";
 import prisma, { type Prisma } from "@cockpit-chess/db";
@@ -14,6 +14,7 @@ import { adminOr404Procedure, publicProcedure } from "../index";
 import { assertLiveMutationActor } from "../lib/admin-presence";
 import { neutralArchiveId } from "../lib/chess-anonymization";
 import { publicReplayWhere } from "../lib/chess-visibility";
+import { OWNER_ACTION_LOCK_WAIT_MS } from "../lib/owner-busy";
 import { cursorPage, cursorPageInput, pageTake, withCursor } from "../lib/pagination";
 import { createProcedureBudget } from "../lib/procedure-budget";
 import { entityId } from "../lib/schemas";
@@ -146,7 +147,7 @@ export const chessModerationRouter = {
     return withCliCredentialLockSlot(() =>
       prisma.$transaction(async (tx) => {
         const reporterId = context.session?.user.id;
-        if (reporterId) await lockCliCredentials(reporterId, tx);
+        if (reporterId) await lockCliCredentialsWithin(reporterId, tx, OWNER_ACTION_LOCK_WAIT_MS);
         let retainedReporter: string | null = null;
         if (reporterId) {
           await tx.$executeRaw`
@@ -207,7 +208,7 @@ export const chessModerationRouter = {
             : { OR: [{ Reports: { some: {} } }, { ModerationActions: { some: {} } }] };
       return withCliCredentialLockSlot(() =>
         prisma.$transaction(async (tx) => {
-          await lockCliCredentials(context.session.user.id, tx);
+          await lockCliCredentialsWithin(context.session.user.id, tx, OWNER_ACTION_LOCK_WAIT_MS);
           await liveAdmin(tx, context);
           const rows = await tx.chessMatch.findMany({
             where: withCursor(where, "createdAt", input.cursor, "desc"),
@@ -225,7 +226,7 @@ export const chessModerationRouter = {
     await consumeModeration(context.session.user.id);
     return withCliCredentialLockSlot(() =>
       prisma.$transaction(async (tx) => {
-        await lockCliCredentials(context.session.user.id, tx);
+        await lockCliCredentialsWithin(context.session.user.id, tx, OWNER_ACTION_LOCK_WAIT_MS);
         await liveAdmin(tx, context);
         await tx.$queryRaw`SELECT "id" FROM "chess_match" WHERE "id" = ${input.id} FOR UPDATE`;
         const row = await tx.chessMatch.findUnique({

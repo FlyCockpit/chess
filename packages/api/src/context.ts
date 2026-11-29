@@ -46,4 +46,6 @@ export async function createContext({ context, clientIp }: CreateContextOptions)
 // build a context without it (absent = cookie session).
 export type Context = Omit<Awaited<ReturnType<typeof createContext>>, "credential"> & {
   credential?: CredentialKind;
+  /** Response headers, injected by the server's ResponseHeadersPlugin (lib/owner-busy.ts). */
+  resHeaders?: Headers;
 };

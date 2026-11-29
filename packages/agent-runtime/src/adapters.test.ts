@@ -723,6 +723,40 @@ describe("createModelAdapter — durable actual-request authorization", () => {
     },
   );
 
+  it.each(["openrouter", "anthropic", "openai-chat", "openai-responses"] as const)(
+    "%s aborts the actual request when the guard's header deadline fires",
+    async (provider) => {
+      for (const authorized of [false, true]) {
+        const deadline = new AbortController();
+        const reason = new Error("headers overdue");
+        const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(
+          (input) =>
+            new Promise<Response>((_, reject) => {
+              const sent = input as Request;
+              // The authorized seam keeps its redirect policy on the re-signalled request.
+              if (authorized) expect(sent.redirect).toBe("error");
+              sent.signal.addEventListener("abort", () => reject(sent.signal.reason));
+              queueMicrotask(() => deadline.abort(reason));
+            }),
+        );
+        const wrapped = requestFetcher({
+          provider,
+          model: "vendor/model",
+          apiKey: "test-key",
+          dataCollection: "deny",
+          ...(authorized ? { authorizeRequest: async () => ({ body }) } : {}),
+          dispatchGuard: (send) => send(deadline.signal),
+        });
+        try {
+          await expect(wrapped(endpoint, { method: "POST", body })).rejects.toBe(reason);
+          expect(fetchSpy).toHaveBeenCalledOnce();
+        } finally {
+          fetchSpy.mockRestore();
+        }
+      }
+    },
+  );
+
   it("refuses unsupported body carriers before invoking authorization or fetch", async () => {
     const authorizeRequest = vi.fn(async () => undefined);
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("{}"));

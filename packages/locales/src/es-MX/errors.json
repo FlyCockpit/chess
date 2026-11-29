@@ -16,6 +16,7 @@
   "rateLimitedWithSeconds": "Demasiados intentos. Inténtalo de nuevo en {{seconds}} segundos.",
   "rootError": "Esta página no cargó. Intenta de nuevo o recarga.",
   "serverError": "Algo no funcionó de nuestra parte. Inténtalo de nuevo en un momento.",
+  "busy": "Tu cuenta está terminando otra solicitud. Inténtalo de nuevo en unos segundos.",
   "sessionEnded": "Tu sesión ha terminado. Inicia sesión de nuevo.",
   "offline": "Sin conexión. Revisa tu conexión.",
   "unreachable": "No se pudo conectar con el servidor. Revisa tu conexión e inténtalo de nuevo.",
