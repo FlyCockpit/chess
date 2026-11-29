@@ -6,7 +6,7 @@ import {
 import type { Context, Env, Hono, Next } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
-import { resolveClientIp } from "./client-ip.js";
+import { resolveClientAddress } from "./client-ip.js";
 import { createRateLimiterMiddleware, setupLimiter } from "./rate-limit.js";
 
 /**
@@ -124,7 +124,7 @@ export function mountSetupRoutes<E extends Env>(app: Hono<E>, options: SetupRout
       event: SETUP_AUDIT_EVENT,
       outcome,
       status,
-      ip: resolveClientIp(c),
+      ip: resolveClientAddress(c),
       requestId: (c.get("requestId" as never) as string | undefined) ?? "-",
     });
   };

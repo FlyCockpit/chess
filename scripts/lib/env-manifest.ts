@@ -1130,13 +1130,15 @@ export const ENV_VARS: EnvVar[] = [
     key: "CHESS_RUN_CONCURRENCY",
     group: "chess",
     source: "default",
-    default: "512",
+    default: "32",
     advanced: true,
-    example: "512",
+    example: "32",
     comment: [
       "Hosted matches one worker process runs at once (1 to 4096). Matches mostly wait",
       "on the network; Stockfish work goes through CHESS_ENGINE_POOL_SIZE instead.",
-      "Size it to memory: docs/deployment.md § Sizing hosted chess.",
+      "The default fits the images' heap caps. Raising it also needs a larger heap",
+      "(NODE_OPTIONS), container memory limit and DATABASE_POOL_MAX:",
+      "docs/deployment.md § Sizing hosted chess.",
     ],
   },
   {

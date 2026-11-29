@@ -24,7 +24,12 @@ const { deleteAccountVerifications } = await import(
   "@cockpit-chess/auth/account-deletion-verifications"
 );
 const { anonymizePublishedReplayBatch } = await import("./chess-anonymization");
-const { cleanupAccountDeletion } = await import("./account-deletion-cleanup");
+const { cleanupAccountDeletion, verifyAccountDeletionRegisterAtStartup } = await import(
+  "./account-deletion-cleanup"
+);
+const { env } = (await import("@cockpit-chess/env/shared")) as unknown as {
+  env: { ACCOUNT_DELETION_REGISTER_DIR?: string };
+};
 const db = vi.mocked(prisma);
 const tx = mockDeep<Prisma.TransactionClient>();
 const resources = {
@@ -240,5 +245,31 @@ describe("resumable account erasure", () => {
     await expect(cleanupAccountDeletion(user.id, resources)).rejects.toBeDefined();
     expect(resources.record).not.toHaveBeenCalled();
     expect(tx.user.delete).not.toHaveBeenCalled();
+  });
+});
+
+describe("verifyAccountDeletionRegisterAtStartup", () => {
+  it("verifies a real register and reports a broken one without its path or records", async () => {
+    const { mkdtemp, rm, writeFile } = await import("node:fs/promises");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const directory = await mkdtemp(join(tmpdir(), "deletion-register-startup-"));
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      env.ACCOUNT_DELETION_REGISTER_DIR = directory;
+      await verifyAccountDeletionRegisterAtStartup();
+      expect(error).not.toHaveBeenCalled();
+      await writeFile(join(directory, "000000000001.json"), "{bad", { mode: 0o600 });
+      await verifyAccountDeletionRegisterAtStartup();
+      expect(error).toHaveBeenCalledOnce();
+      expect(JSON.stringify(error.mock.calls)).not.toContain(directory);
+      env.ACCOUNT_DELETION_REGISTER_DIR = undefined;
+      await verifyAccountDeletionRegisterAtStartup();
+      expect(error).toHaveBeenCalledOnce();
+    } finally {
+      env.ACCOUNT_DELETION_REGISTER_DIR = undefined;
+      error.mockRestore();
+      await rm(directory, { recursive: true, force: true });
+    }
   });
 });

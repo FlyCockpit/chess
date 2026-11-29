@@ -150,6 +150,16 @@ test("writer keys stay in startup and backup, monitor keys only reach selected r
   }
 });
 
+test("every runtime role has a memory limit sized for the default heap and concurrency", () => {
+  for (const topology of ["app", "app-worker"] as const) {
+    const compose = generateDokployCompose({ ...defaults, topology });
+    assert.match(block(compose, "server"), /resources:\n {8}limits:\n {10}memory: 2560M\n/);
+    if (topology === "app-worker")
+      assert.match(block(compose, "worker"), /resources:\n {8}limits:\n {10}memory: 2048M\n/);
+    else assert.equal(block(compose, "worker"), "");
+  }
+});
+
 test("compose DAG has one server leader, isolated storage, opt-in daily service and proxy policies", () => {
   for (const topology of ["app", "app-worker"] as const) {
     const compose = generateDokployCompose({ ...defaults, topology, backups: true });
@@ -428,6 +438,12 @@ test("public fixture keeps one current SHA, migration leader and external consum
   assert.equal(backup.image, server.image);
   assert.equal(backup.command, "backup-schedule");
   assert.deepEqual(backup.profiles, ["backup"]);
+  // Sized for the default heap caps and 32 slots (docs/deployment.md § Sizing hosted chess);
+  // the worker runs every match and holds a lock slot per request until headers.
+  assert.equal(server.deploy.resources.limits.memory, "1536M");
+  assert.equal(worker.deploy.resources.limits.memory, "2048M");
+  assert.equal(server.environment.DATABASE_POOL_MAX, "10");
+  assert.equal(worker.environment.DATABASE_POOL_MAX, "34");
   assert.equal(server.environment.MIGRATE_ON_START, "true");
   assert.equal(server.environment.WORKER_MODE, "external");
   assert.equal(worker.environment.MIGRATE_ON_START, "false");
@@ -457,7 +473,7 @@ test("public fixture requires same-origin secrets and measured ingress without p
     assert.equal(role.environment.SMTP_PORT, "465");
     assert.match(role.environment.SMTP_PASS, /^\$\{SMTP_PASS:\?/);
     assert.match(role.environment.CHESS_PROVIDER_KEY_SECRET, /^\$\{CHESS_PROVIDER_KEY_SECRET:\?/);
-    assert.equal(role.environment.CHESS_RUN_CONCURRENCY, "512");
+    assert.equal(role.environment.CHESS_RUN_CONCURRENCY, "32");
     assert.equal(role.environment.CHESS_ENGINE_POOL_SIZE, "2");
     assert.equal(
       role.environment.CHESS_PROVIDER_KEY_SECRET_PREVIOUS,

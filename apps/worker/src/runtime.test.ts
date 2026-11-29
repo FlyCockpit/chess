@@ -11,6 +11,7 @@ const state = vi.hoisted(() => ({
     close: ReturnType<typeof vi.fn>;
   }>,
   ping: vi.fn(),
+  verifyRegister: vi.fn(async () => {}),
   disconnect: vi.fn(),
   scheduler: vi.fn(),
   heartbeatStart: vi.fn(),
@@ -56,6 +57,9 @@ vi.mock("./backup-freshness-scheduler.js", () => ({
 vi.mock("./operational-alerts.js", () => ({
   closeOperationalAlertConnection: () => state.events.push("alerts-close"),
   sendOperationalFailureAlert: vi.fn(async () => {}),
+}));
+vi.mock("@cockpit-chess/api/lib/account-deletion-cleanup", () => ({
+  verifyAccountDeletionRegisterAtStartup: state.verifyRegister,
 }));
 vi.mock("./chess-key-revocations.js", () => ({
   startChessKeyRevocations: vi.fn(async () => {}),
@@ -104,6 +108,7 @@ beforeEach(() => {
   state.workers.length = 0;
   state.events.length = 0;
   state.ping.mockResolvedValue("PONG");
+  state.verifyRegister.mockResolvedValue(undefined);
   state.waitReady.mockResolvedValue(undefined);
   state.run.mockImplementation(() => new Promise<void>(() => {}));
   state.scheduler.mockImplementation(async () => {
@@ -133,6 +138,8 @@ describe("startWorkerRuntime", () => {
       ),
     ).toBe(true);
     expect(state.events.lastIndexOf("scheduler")).toBeLessThan(state.events.indexOf("run"));
+    // The deletion register's full chain is verified once, at startup.
+    expect(state.verifyRegister).toHaveBeenCalledOnce();
     expect(runtime.isReady()).toBe(true);
     await expect(startWorkerRuntime({ embedded: true, onFatal: vi.fn() })).rejects.toThrow(
       "already started",

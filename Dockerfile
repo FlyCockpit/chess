@@ -212,9 +212,12 @@ ENV NODE_ENV=production
 # Default Node heap cap so the server behaves predictably on small hosts.
 # Deploy-time env always wins (`docker run -e NODE_OPTIONS=…` / the
 # orchestrator's env panel). SSR + Prisma + request handling live on the V8
-# heap, so 512 MB is the safe floor for the server. Size the container's memory
-# LIMIT ~25–50% above this cap to leave room for native allocations when using
-# an external worker.
+# heap, so 512 MB is the safe floor for the server itself. With the default
+# WORKER_MODE=embedded the server also runs up to CHESS_RUN_CONCURRENCY matches
+# (default 32) at up to 16 MB each in the worst case (docs/deployment.md
+# § Sizing hosted chess), so the default cap is 512 + 32 × 16 = 1024 MB. Raise
+# both together. Size the container's memory LIMIT ~25–50% above this cap to
+# leave room for native allocations, plus the Stockfish processes when embedded.
 #
 # Do not lower this from plan arithmetic alone. The tempting argument is a
 # small plan with a 512 MB TOTAL memory limit, where a 512 MB heap cap lets
@@ -225,7 +228,7 @@ ENV NODE_ENV=production
 # lower number under load, the trade is a guaranteed heap OOM for a possible one.
 # Measure the heap high-water mark under real SSR traffic first; if it does not
 # sit comfortably under the proposed cap, the answer is a larger plan.
-ENV NODE_OPTIONS="--max-old-space-size=512"
+ENV NODE_OPTIONS="--max-old-space-size=1024"
 WORKDIR /app
 
 # Copy workspace config (pnpm --filter reads it at runtime)

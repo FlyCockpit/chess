@@ -13,7 +13,10 @@ import {
   forgetChessKeyRevocations,
 } from "@cockpit-chess/queue/chess-key-revocation";
 import { z } from "zod";
-import { appendAccountDeletionSuppression } from "../../../../scripts/backup/account-deletion-suppression.mjs";
+import {
+  appendAccountDeletionSuppression,
+  verifyAccountDeletionRegister,
+} from "../../../../scripts/backup/account-deletion-suppression.mjs";
 import { anonymizePublishedReplayBatch } from "./chess-anonymization";
 import { CHESS_CREATE_LOCK } from "./chess-locks";
 import { getCachedModelCatalog } from "./chess-models";
@@ -63,6 +66,24 @@ const effects: CleanupEffects = {
   purgeJobs: purgeChessJobs,
   retireKeyState: (id) => forgetChessKeyRevocations(redisConnection, id),
 };
+
+/**
+ * Verify the external register's whole digest chain once when a worker starts,
+ * so later appends (one per cleanup phase, inside CHESS_CREATE_LOCK) read and
+ * sync only their own record. Never fatal and never logs paths or records: a
+ * register that fails here fails every append too, so deletions stay pending
+ * until the operator repairs it, while matches keep running.
+ */
+export async function verifyAccountDeletionRegisterAtStartup(): Promise<void> {
+  if (!env.ACCOUNT_DELETION_REGISTER_DIR) return;
+  try {
+    await verifyAccountDeletionRegister(env.ACCOUNT_DELETION_REGISTER_DIR);
+  } catch {
+    console.error(
+      "[account-deletion] The deletion register failed verification at startup; account deletions stay pending until it is repaired (docs/backup-restore.md).",
+    );
+  }
+}
 
 /**
  * One bounded crash-safe phase. Missing authority is a completed retry, never an

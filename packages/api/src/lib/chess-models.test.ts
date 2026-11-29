@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   CATALOG_TTL_MS,
+  getBillingModelCatalog,
   getCachedModelCatalog,
   getModelCatalog,
   openRouterModelsUrl,
@@ -130,5 +131,68 @@ describe("getModelCatalog", () => {
       vi.fn(async () => ok()),
     );
     expect(recovered.stale).toBe(false);
+  });
+});
+
+describe("getBillingModelCatalog", () => {
+  beforeEach(() => resetModelCatalogCache());
+  const priced = (prompt: string, completion: string) => async () =>
+    Response.json({ data: [{ id: "vendor/model", pricing: { prompt, completion } }] });
+
+  it("prices from the shared cached copy, rounding per-token quotes up, never down", async () => {
+    const fetcher = vi.fn(priced("0.0000001000004", "0.000002"));
+    const first = await getBillingModelCatalog([], Date.now(), fetcher);
+    // The display price rounds to 1e-6 per million (0.1); billing keeps the fraction.
+    expect(first.models.get("vendor/model")?.promptPerMillion).toBe(0.1);
+    expect(first.rates.get("vendor/model")).toEqual({
+      inputMicrosPerMillion: 100001,
+      outputMicrosPerMillion: 2_000_000,
+    });
+    await getBillingModelCatalog([], Date.now(), fetcher);
+    await getModelCatalog(Date.now(), fetcher);
+    expect(fetcher).toHaveBeenCalledOnce();
+  });
+
+  it("refuses the stale copy a failed refresh keeps for the picker", async () => {
+    await getBillingModelCatalog([], Date.now(), priced("0.000001", "0.000002"));
+    const failing = vi.fn(async () => new Response("down", { status: 503 }));
+    const later = Date.now() + CATALOG_TTL_MS + 1;
+    await expect(getBillingModelCatalog([], later, failing)).rejects.toThrow(/stale/);
+    // The picker still gets it, marked stale.
+    expect((await getModelCatalog(later, failing)).stale).toBe(true);
+    // A successful refresh prices runs again.
+    const recovered = await getBillingModelCatalog([], later, priced("0.000003", "0.000004"));
+    expect(recovered.rates.get("vendor/model")?.inputMicrosPerMillion).toBe(3_000_000);
+  });
+
+  it("refetches once, coalesced, when a run needs a model the cached copy lacks", async () => {
+    const listing = (ids: string[]) => async () =>
+      Response.json({
+        data: ids.map((id) => ({ id, pricing: { prompt: "0.000001", completion: "0.000001" } })),
+      });
+    const first = vi.fn(listing(["vendor/old"]));
+    await getBillingModelCatalog(["vendor/old"], Date.now(), first);
+    const second = vi.fn(listing(["vendor/old", "vendor/new"]));
+    const [a, b] = await Promise.all([
+      getBillingModelCatalog(["vendor/new"], Date.now(), second),
+      getBillingModelCatalog(["vendor/new"], Date.now(), second),
+    ]);
+    expect(second).toHaveBeenCalledOnce();
+    expect(a.rates.has("vendor/new")).toBe(true);
+    expect(b.rates.has("vendor/new")).toBe(true);
+    // Known models never refetch inside the TTL; an unknown one stays missing.
+    const third = vi.fn(listing(["vendor/old", "vendor/new"]));
+    await getBillingModelCatalog(["vendor/old", "vendor/new"], Date.now(), third);
+    expect(third).not.toHaveBeenCalled();
+    expect(
+      (await getBillingModelCatalog(["vendor/gone"], Date.now(), third)).rates.has("vendor/gone"),
+    ).toBe(false);
+    expect(third).toHaveBeenCalledOnce();
+  });
+
+  it("throws when no copy was ever fetched", async () => {
+    await expect(
+      getBillingModelCatalog([], Date.now(), async () => new Response("down", { status: 503 })),
+    ).rejects.toThrow(/503/);
   });
 });

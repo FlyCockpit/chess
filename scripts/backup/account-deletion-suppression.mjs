@@ -10,7 +10,7 @@
  */
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { access, link, lstat, open, opendir, unlink } from "node:fs/promises";
+import { access, link, lstat, open, opendir, stat, unlink } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -195,6 +195,8 @@ export async function assertAccountDeletionRegisterAvailable(directory) {
   }
 }
 
+const recordName = (sequence) => `${String(sequence).padStart(12, "0")}.json`;
+
 /** @param {string} path @param {number} sequence @param {boolean} durable */
 async function readRecord(path, sequence, durable) {
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -224,8 +226,8 @@ async function readRecord(path, sequence, durable) {
   }
 }
 
-/** @param {string} directory @param {boolean} durable */
-async function readRegister(directory, durable) {
+/** @param {string} directory */
+async function readRegister(directory) {
   const sequences = [];
   for await (const entry of await opendir(directory)) {
     // Only the random staging names produced below are uncommitted and ignored.
@@ -245,23 +247,160 @@ async function readRegister(directory, durable) {
   const records = [];
   for (const [index, sequence] of sequences.entries()) {
     if (sequence !== index + 1) throw new Error("Deletion suppression register sequence gap");
-    records.push(
-      await readRecord(
-        join(directory, `${String(sequence).padStart(12, "0")}.json`),
-        sequence,
-        durable,
-      ),
-    );
+    records.push(await readRecord(join(directory, recordName(sequence)), sequence, false));
   }
   return { head: validateChain(records), records };
 }
 
 /**
+ * The chain this process has verified, per register directory (and the
+ * directory's device/inode, so a replaced directory is verified again). The
+ * full chain is verified once, by {@link verifyAccountDeletionRegister} at
+ * worker startup or by the first append in a process, and again by every
+ * backup and restore (`readAccountDeletionRegister`); an append then reads only
+ * the records other processes added since and the one record it needs. Any
+ * failure drops the cache, so the next append verifies the whole chain again.
+ * @typedef {{dev: number, ino: number, count: number, digest: string,
+ *   subjects: Map<string, {sequence: number, digest: string}>}} VerifiedChain
+ * @type {Map<string, VerifiedChain>}
+ */
+const verifiedChains = new Map();
+/** Appends and verifications of one directory in this process run one at a time. @type {Map<string, Promise<unknown>>} */
+const directoryQueues = new Map();
+
+/** @template T @param {string} directory @param {() => Promise<T>} run @returns {Promise<T>} */
+function serialized(directory, run) {
+  const previous = directoryQueues.get(directory) ?? Promise.resolve();
+  const next = previous.then(run, run);
+  const settled = next.catch(() => {});
+  directoryQueues.set(directory, settled);
+  void settled.then(() => {
+    if (directoryQueues.get(directory) === settled) directoryQueues.delete(directory);
+  });
+  return next;
+}
+
+/**
+ * A path that resolves through the open directory descriptor, so reads, staging,
+ * links and unlinks all happen in the directory whose descriptor is fsynced,
+ * even if the configured path is renamed or replaced meanwhile (Node has no
+ * openat/linkat). Linux only (the deployed platform); elsewhere the configured
+ * path, and the final identity check, are all there is.
+ * @param {string} directory @param {import("node:fs/promises").FileHandle} parent
+ * @param {import("node:fs").Stats} info
+ */
+async function anchoredPath(directory, parent, info) {
+  if (process.platform !== "linux") return directory;
+  const anchored = `/proc/self/fd/${parent.fd}`;
+  const resolved = await stat(anchored);
+  if (resolved.dev !== info.dev || resolved.ino !== info.ino)
+    throw new Error("Deletion suppression directory descriptor could not be anchored");
+  return anchored;
+}
+
+/**
+ * @param {string} key the configured path @param {string} base its anchored path
+ * @param {import("node:fs").Stats} info @returns {Promise<VerifiedChain>}
+ */
+async function verifyChain(key, base, info) {
+  verifiedChains.delete(key);
+  const { records } = await readRegister(base);
+  const chain = {
+    dev: info.dev,
+    ino: info.ino,
+    count: records.length,
+    digest: records.at(-1)?.digest ?? GENESIS_DIGEST,
+    subjects: new Map(
+      records.map((record) => [
+        record.subjectHash,
+        { sequence: record.sequence, digest: record.digest },
+      ]),
+    ),
+  };
+  verifiedChains.set(key, chain);
+  return chain;
+}
+
+/**
+ * The newest record this process verified must still be there, unchanged: a
+ * register volume rolled back or truncated under a running process is refused
+ * here (one read), not only at the next startup, backup or restore.
+ * @param {string} directory @param {VerifiedChain} chain
+ */
+async function assertVerifiedTail(directory, chain) {
+  if (chain.count === 0) return;
+  const record = await readRecord(join(directory, recordName(chain.count)), chain.count, false);
+  if (record.digest !== chain.digest)
+    throw new Error("Deletion suppression register changed after verification");
+}
+
+/**
+ * The configured path must still name the directory whose descriptor this
+ * append syncs; otherwise its link went elsewhere and success is not durable.
+ * @param {string} directory @param {import("node:fs").Stats} info
+ */
+async function assertSameDirectory(directory, info) {
+  const current = await lstat(directory);
+  if (current.dev !== info.dev || current.ino !== info.ino)
+    throw new Error("Deletion suppression directory was replaced during an append");
+}
+
+/**
+ * Adopt the records other processes linked after this process last looked:
+ * only sequence count + 1 onwards, each validated against the verified chain.
+ * @param {string} directory @param {VerifiedChain} chain
+ */
+async function adoptTail(directory, chain) {
+  while (true) {
+    const sequence = chain.count + 1;
+    if (sequence > MAX_RECORDS) return;
+    let record;
+    try {
+      record = await readRecord(join(directory, recordName(sequence)), sequence, false);
+    } catch (error) {
+      if (/** @type {NodeJS.ErrnoException} */ (error).code === "ENOENT") return;
+      throw error;
+    }
+    if (record.previousDigest !== chain.digest)
+      throw new Error("Deletion suppression register sequence gap or digest chain mismatch");
+    if (chain.subjects.has(record.subjectHash))
+      throw new Error("Duplicate subject in deletion suppression register");
+    chain.subjects.set(record.subjectHash, { sequence, digest: record.digest });
+    chain.count = sequence;
+    chain.digest = record.digest;
+  }
+}
+
+/**
+ * Verify the whole register chain now and remember it for later appends in
+ * this process. Run at worker startup; restores and backups verify on their own.
+ * @param {string | undefined} directory
+ * @returns {Promise<string>} the verified head
+ */
+export async function verifyAccountDeletionRegister(directory) {
+  const location = /** @type {string} */ (directory);
+  await openDirectory(directory).then((handle) => handle.close());
+  return serialized(location, async () => {
+    const parent = await openDirectory(directory);
+    try {
+      const info = await parent.stat();
+      const chain = await verifyChain(location, await anchoredPath(location, parent, info), info);
+      return `${chain.count}:${chain.digest}`;
+    } finally {
+      await parent.close();
+    }
+  });
+}
+
+/**
  * CAS by hard-linking the next sequence: distinct concurrent appends serialize
- * without a lock. EEXIST means re-read the winning chain and retry; an existing
- * subject is idempotent. File and directory fsync precede every successful return,
- * including retries that adopt another worker's entry. A failed append leaves
- * deletion pending; no partially written record is ever committed.
+ * without a lock. EEXIST means adopt the winning records and retry; an existing
+ * subject is idempotent. The subject's own record file and the directory are
+ * fsynced before every successful return, including retries that adopt another
+ * worker's entry; older records are neither re-read nor re-synced (their
+ * writers synced them before linking, and the directory sync covers their
+ * names). A failed append leaves deletion pending; no partially written record
+ * is ever committed.
  * @param {{directory: string | undefined, userId: string, requestedAt: Date, now?: Date}} input
  */
 export async function appendAccountDeletionSuppression({
@@ -277,59 +416,88 @@ export async function appendAccountDeletionSuppression({
       Math.max(now.getTime(), requestedAt.getTime()) + RETENTION_MS,
     ).toISOString(),
   };
-  const parent = await openDirectory(directory);
   const location = /** @type {string} */ (directory);
-  try {
-    while (true) {
-      const snapshot = await readRegister(location, true);
-      if (snapshot.records.some((record) => record.subjectHash === subjectHash)) {
-        await parent.sync();
-        return;
-      }
-      if (snapshot.records.length >= MAX_RECORDS)
-        throw new Error("Deletion suppression register exceeds restore capacity");
-      const payload = {
-        version: /** @type {const} */ (2),
-        ...dates,
-        subjectHash,
-        sequence: snapshot.records.length + 1,
-        previousDigest: snapshot.head.split(":")[1],
-      };
-      const record = validateRecord({ ...payload, digest: recordDigest(payload) });
-      const destination = join(location, `${String(record.sequence).padStart(12, "0")}.json`);
-      const pending = join(location, `.pending-${subjectHash}-${randomUUID()}`);
-      let created = false;
-      let committed = false;
+  // Validated before queueing; the descriptor itself is opened inside the
+  // queue, right before the operations it must describe.
+  await openDirectory(directory).then((handle) => handle.close());
+  await serialized(location, async () => {
+    const parent = await openDirectory(directory);
+    try {
       try {
-        const file = await open(
-          pending,
-          constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
-          0o600,
-        );
-        created = true;
-        try {
-          await file.writeFile(`${JSON.stringify(record)}\n`);
-          await file.sync();
-        } finally {
-          await file.close();
+        const info = await parent.stat();
+        const base = await anchoredPath(location, parent, info);
+        let chain = verifiedChains.get(location);
+        if (!chain || chain.dev !== info.dev || chain.ino !== info.ino)
+          chain = await verifyChain(location, base, info);
+        await assertVerifiedTail(base, chain);
+        while (true) {
+          await adoptTail(base, chain);
+          const existing = chain.subjects.get(subjectHash);
+          if (existing) {
+            const record = await readRecord(
+              join(base, recordName(existing.sequence)),
+              existing.sequence,
+              true,
+            );
+            if (record.digest !== existing.digest || record.subjectHash !== subjectHash)
+              throw new Error("Deletion suppression record changed after verification");
+            await parent.sync();
+            await assertSameDirectory(location, info);
+            return;
+          }
+          if (chain.count >= MAX_RECORDS)
+            throw new Error("Deletion suppression register exceeds restore capacity");
+          const payload = {
+            version: /** @type {const} */ (2),
+            ...dates,
+            subjectHash,
+            sequence: chain.count + 1,
+            previousDigest: chain.digest,
+          };
+          const record = validateRecord({ ...payload, digest: recordDigest(payload) });
+          const destination = join(base, recordName(record.sequence));
+          const pending = join(base, `.pending-${subjectHash}-${randomUUID()}`);
+          let created = false;
+          let committed = false;
+          try {
+            const file = await open(
+              pending,
+              constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+              0o600,
+            );
+            created = true;
+            try {
+              await file.writeFile(`${JSON.stringify(record)}\n`);
+              await file.sync();
+            } finally {
+              await file.close();
+            }
+            try {
+              await link(pending, destination);
+              committed = true;
+            } catch (error) {
+              if (/** @type {NodeJS.ErrnoException} */ (error).code !== "EEXIST") throw error;
+            }
+          } finally {
+            if (created) await unlink(pending);
+          }
+          if (committed) {
+            await parent.sync();
+            await assertSameDirectory(location, info);
+            chain.subjects.set(subjectHash, { sequence: record.sequence, digest: record.digest });
+            chain.count = record.sequence;
+            chain.digest = record.digest;
+            return;
+          }
         }
-        try {
-          await link(pending, destination);
-          committed = true;
-        } catch (error) {
-          if (/** @type {NodeJS.ErrnoException} */ (error).code !== "EEXIST") throw error;
-        }
-      } finally {
-        if (created) await unlink(pending);
+      } catch (error) {
+        verifiedChains.delete(location);
+        throw error;
       }
-      if (committed) {
-        await parent.sync();
-        return;
-      }
+    } finally {
+      await parent.close();
     }
-  } finally {
-    await parent.close();
-  }
+  });
 }
 
 /**
@@ -341,7 +509,7 @@ export async function appendAccountDeletionSuppression({
 export async function readAccountDeletionRegister(directory) {
   const parent = await openDirectory(directory);
   try {
-    return await readRegister(/** @type {string} */ (directory), false);
+    return await readRegister(/** @type {string} */ (directory));
   } finally {
     await parent.close();
   }

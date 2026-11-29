@@ -10,7 +10,7 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomUUID } from "node:crypto";
 import { cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -166,6 +166,8 @@ async function deviceFlowRaceCheck() {
   const observer = new pg.Client({ connectionString: process.env.DATABASE_URL });
   await observer.connect();
   const userId = `race-${randomUUID()}`;
+  const adminId = `race-admin-${randomUUID()}`;
+  const browserCodes = [];
   const deviceSessions = () =>
     prisma.session.count({ where: { userId, origin: cli.DEVICE_FLOW_SESSION_ORIGIN } });
   const approvedCode = async () => {
@@ -291,8 +293,81 @@ async function deviceFlowRaceCheck() {
     assert.equal((await redeem(expired)).status, 400);
     assert.equal(await deviceSessions(), 1, "used/expired approval creates no extra session");
     console.log("device flow: redemption/reset locks and expired/used codes passed on real PG.");
+
+    // 6. An impersonating admin cannot approve a code for the impersonated
+    //    user: the device session it mints has no `impersonatedBy` and would
+    //    outlive stop-impersonating and the demotion sweep. The same browser
+    //    session without `impersonatedBy` approves, so the refusal is the
+    //    impersonation alone.
+    const context = await auth.$context;
+    await prisma.user.create({
+      data: {
+        id: adminId,
+        name: "Impersonator",
+        email: `${adminId}@example.test`,
+        emailVerified: true,
+        role: "admin",
+      },
+    });
+    const browserToken = randomUUID();
+    const browser = await prisma.session.create({
+      data: {
+        id: randomUUID(),
+        userId,
+        token: browserToken,
+        expiresAt: new Date(Date.now() + 600_000),
+        impersonatedBy: adminId,
+      },
+    });
+    const signature = createHmac("sha256", context.secret).update(browserToken).digest("base64");
+    const cookie = `${context.authCookies.sessionToken.name}=${encodeURIComponent(`${browserToken}.${signature}`)}`;
+    const pendingCode = async () => {
+      const userCode = randomUUID().replaceAll("-", "").slice(0, 8).toUpperCase();
+      browserCodes.push(userCode);
+      // Claimed by this user, as opening the verification page does.
+      await prisma.deviceCode.create({
+        data: {
+          deviceCode: randomUUID(),
+          userCode,
+          userId,
+          status: "pending",
+          clientId: cli.CLI_CLIENT_ID,
+          expiresAt: new Date(Date.now() + 600_000),
+        },
+      });
+      return userCode;
+    };
+    const approve = (userCode) =>
+      auth.handler(
+        new Request(`${process.env.BETTER_AUTH_URL}/api/auth/device/approve`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            origin: process.env.BETTER_AUTH_URL,
+            cookie,
+          },
+          body: JSON.stringify({ userCode }),
+        }),
+      );
+    const impersonatedCode = await pendingCode();
+    const impersonated = await approve(impersonatedCode);
+    assert.equal(impersonated.status, 401, await impersonated.clone().text());
+    assert.equal(
+      (await prisma.deviceCode.findFirstOrThrow({ where: { userCode: impersonatedCode } })).status,
+      "pending",
+      "an impersonated session approves nothing",
+    );
+    await prisma.session.update({ where: { id: browser.id }, data: { impersonatedBy: null } });
+    const ownCode = await pendingCode();
+    const own = await approve(ownCode);
+    assert.equal(own.status, 200, await own.clone().text());
+    const approved = await prisma.deviceCode.findFirstOrThrow({ where: { userCode: ownCode } });
+    assert.equal(approved.status, "approved");
+    assert.equal(approved.userId, userId);
+    console.log("device flow: impersonated approval refused, own approval passed on real PG.");
   } finally {
-    await prisma.user.deleteMany({ where: { id: userId } });
+    await prisma.deviceCode.deleteMany({ where: { userCode: { in: browserCodes } } });
+    await prisma.user.deleteMany({ where: { id: { in: [userId, adminId] } } });
     await observer.end();
     await prisma.$disconnect();
   }

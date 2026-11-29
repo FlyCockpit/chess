@@ -117,6 +117,7 @@ vi.mock("./rate-limit.js", () => ({
   readyLimiter: {},
   rpcLimiter: {},
   runnerClaimBeginLimiter: { name: "claim-begin" },
+  runnerClaimPendingIpLimiter: { name: "claim-pending-ip" },
   runnerClaimPollLimiter: { name: "claim-poll" },
   runnerClaimExchangeLimiter: { name: "claim-exchange" },
   runnerWsConnectIpLimiter: {},
@@ -286,7 +287,7 @@ it("mounts the dedicated claim budget and body bound before the general body mid
   });
   expect(accepted.status).toBe(200);
   expect(state.runnerBegin).toHaveBeenCalledExactlyOnceWith({ proof });
-  expect(state.order).toEqual(["claim-begin"]);
+  expect(state.order).toEqual(["claim-begin", "claim-pending-ip"]);
   const oversized = await request("/api/cli/runner/begin", {
     method: "POST",
     headers: { "content-type": "application/json", "content-length": String(11 * 1024 * 1024) },

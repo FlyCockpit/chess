@@ -22,6 +22,7 @@ export function appendAccountDeletionSuppression(input: {
   requestedAt: Date;
   now?: Date;
 }): Promise<void>;
+export function verifyAccountDeletionRegister(directory: string | undefined): Promise<string>;
 export function readAccountDeletionSuppressions(
   directory: string | undefined,
 ): Promise<AccountDeletionSuppression[]>;

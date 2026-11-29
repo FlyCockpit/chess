@@ -27,7 +27,10 @@ vi.mock("./rate-limit.js", async () => {
       },
   };
 });
-vi.mock("./client-ip.js", () => ({ resolveClientIp: () => "203.0.113.5" }));
+vi.mock("./client-ip.js", () => ({
+  resolveClientIp: () => "203.0.113.5",
+  resolveClientAddress: () => "203.0.113.5",
+}));
 vi.mock("@cockpit-chess/api/lib/admin-bootstrap", () => ({ bootstrapFirstAdmin: vi.fn() }));
 
 const {

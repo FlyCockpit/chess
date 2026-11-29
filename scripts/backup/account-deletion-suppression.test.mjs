@@ -27,6 +27,7 @@ import {
   EMPTY_REGISTER_HEAD,
   readAccountDeletionRegister,
   readAccountDeletionSuppressions,
+  verifyAccountDeletionRegister,
 } from "./account-deletion-suppression.mjs";
 
 const requestedAt = new Date("2026-11-28T03:00:00.000Z");
@@ -116,7 +117,6 @@ test("register append is durable, purpose-bound, idempotent and contains no raw 
 
 test("distinct concurrent processes serialize and repeated subjects remain idempotent", async () => {
   await withDirectory(async (directory) => {
-    const moduleUrl = new URL("./account-deletion-suppression.mjs", import.meta.url).href;
     const users = Array.from({ length: 12 }, (_, index) => `concurrent-${index}`);
     const results = await Promise.all(
       users.map((userId) =>
@@ -152,8 +152,20 @@ test("distinct concurrent processes serialize and repeated subjects remain idemp
   });
 });
 
+const moduleUrl = new URL("./account-deletion-suppression.mjs", import.meta.url).href;
+/** Append from a separate process (another worker), with its own verified-chain cache. */
+const appendElsewhere = (directory, userId) =>
+  runNode([
+    "--input-type=module",
+    "-e",
+    `import { appendAccountDeletionSuppression as append } from ${JSON.stringify(moduleUrl)};
+     await append({ directory: ${JSON.stringify(directory)}, userId: ${JSON.stringify(userId)},
+       requestedAt: new Date(${JSON.stringify(requestedAt.toISOString())}),
+       now: new Date(${JSON.stringify(requestedAt.toISOString())}) });`,
+  ]);
+
 test("CAS retry fsyncs the winning file and parent before idempotent success", {
-  timeout: 10_000,
+  timeout: 20_000,
 }, async () => {
   await withDirectory(async (directory) => {
     const handle = await open(directory);
@@ -161,31 +173,28 @@ test("CAS retry fsyncs the winning file and parent before idempotent success", {
     await handle.close();
     const originalSync = prototype.sync;
     const synced = [];
-    let staged = 0;
-    let release;
-    const bothStaged = new Promise((resolve) => {
-      release = resolve;
-    });
+    let raced = false;
+    // This process has verified the empty chain and staged its record. Before
+    // it links, another worker process commits the same subject at the same
+    // sequence, so this hard-link CAS loses with EEXIST and must adopt it.
     const syncMock = mock.method(prototype, "sync", async function () {
       const info = await this.stat();
       await originalSync.call(this);
       synced.push({ inode: info.ino, directory: info.isDirectory() });
-      // Both workers saw the empty chain. Hold their staged writes until each
-      // reaches fsync, forcing one hard-link CAS to lose with EEXIST.
-      if (!info.isDirectory() && staged < 2) {
-        staged += 1;
-        if (staged === 2) release();
-        await bothStaged;
+      if (!info.isDirectory() && !raced) {
+        raced = true;
+        const other = await appendElsewhere(directory, input.userId);
+        assert.equal(other.code, 0, other.stderr);
       }
     });
     try {
-      await Promise.all(
-        Array.from({ length: 2 }, () => appendAccountDeletionSuppression({ ...input, directory })),
-      );
+      await appendAccountDeletionSuppression({ ...input, directory });
+      assert.ok(raced);
       const winner = await stat(join(directory, entryName(1)));
-      assert.equal(synced.filter((event) => event.inode === winner.ino).length, 2);
-      assert.equal(synced.filter((event) => event.directory).length, 2);
+      assert.equal(synced.filter((event) => event.inode === winner.ino).length, 1);
+      assert.equal(synced.filter((event) => event.directory).length, 1);
       assert.equal(synced.at(-1).directory, true);
+      assert.deepEqual(await readdir(directory), [entryName(1)]);
     } finally {
       syncMock.mock.restore();
     }
@@ -418,6 +427,8 @@ test("strict v2 shape, digest, sequence, chain, uniqueness and size are enforced
       mutate(record, snapshot.records[0]);
       await writeFile(join(directory, entryName(2)), JSON.stringify(record));
       await assert.rejects(() => readAccountDeletionRegister(directory), undefined, name);
+      // Startup verification refuses, and drops the chain this process trusted.
+      await assert.rejects(() => verifyAccountDeletionRegister(directory), undefined, name);
       await assert.rejects(
         () => appendAccountDeletionSuppression({ ...input, directory }),
         undefined,
@@ -447,6 +458,7 @@ test("strict v2 shape, digest, sequence, chain, uniqueness and size are enforced
         await mkdir(path, { mode: 0o700 });
       }
       await assert.rejects(() => readAccountDeletionRegister(directory), undefined, kind);
+      await assert.rejects(() => verifyAccountDeletionRegister(directory), undefined, kind);
       await assert.rejects(
         () => appendAccountDeletionSuppression({ ...input, directory }),
         undefined,
@@ -512,11 +524,265 @@ test("corrupt, unexpected, permissive, mismatched and symlink records refuse res
         await symlink(join(directory, "missing"), path);
       }
       await assert.rejects(() => readAccountDeletionSuppressions(directory), undefined, mode);
+      await assert.rejects(() => verifyAccountDeletionRegister(directory), undefined, mode);
       await assert.rejects(
         () => appendAccountDeletionSuppression({ ...input, directory }),
         undefined,
         mode,
       );
+    });
+  }
+});
+
+test("an append syncs only its own record and the directory, and reads only new records", async () => {
+  await withDirectory(async (directory) => {
+    for (let index = 0; index < 40; index++)
+      await appendAccountDeletionSuppression({ ...input, directory, userId: `history-${index}` });
+    assert.equal(
+      await verifyAccountDeletionRegister(directory),
+      (await readAccountDeletionRegister(directory)).head,
+    );
+    const handle = await open(directory);
+    const prototype = Object.getPrototypeOf(handle);
+    await handle.close();
+    const originalSync = prototype.sync;
+    const originalRead = prototype.read;
+    const events = [];
+    const syncMock = mock.method(prototype, "sync", async function () {
+      events.push((await this.stat()).isDirectory() ? "sync:directory" : "sync:file");
+      return originalSync.call(this);
+    });
+    const readMock = mock.method(prototype, "read", function (...args) {
+      events.push("read");
+      return originalRead.apply(this, args);
+    });
+    try {
+      // A new subject: the staged record and the directory, no history re-read.
+      // One read: the newest verified record must still be there, unchanged.
+      await appendAccountDeletionSuppression({ ...input, directory, userId: "new-subject" });
+      assert.deepEqual(events, ["read", "sync:file", "sync:directory"]);
+      events.length = 0;
+      // An idempotent retry (every cleanup phase records again): its own record only.
+      await appendAccountDeletionSuppression({ ...input, directory, userId: "history-7" });
+      assert.deepEqual(events, ["read", "read", "sync:file", "sync:directory"]);
+      events.length = 0;
+      // Two records another worker added since are read, not synced; ours chains after them.
+      for (const userId of ["elsewhere-1", "elsewhere-2"]) {
+        const other = await appendElsewhere(directory, userId);
+        assert.equal(other.code, 0, other.stderr);
+      }
+      events.length = 0;
+      await appendAccountDeletionSuppression({ ...input, directory, userId: "after-elsewhere" });
+      assert.deepEqual(events, ["read", "read", "read", "sync:file", "sync:directory"]);
+    } finally {
+      syncMock.mock.restore();
+      readMock.mock.restore();
+    }
+    const snapshot = await readAccountDeletionRegister(directory);
+    assert.equal(snapshot.records.length, 44);
+    assert.equal(
+      snapshot.records.at(-1).subjectHash,
+      accountDeletionSubjectHash("after-elsewhere"),
+    );
+    assertAccountDeletionRegisterHead(snapshot, snapshot.head);
+  });
+});
+
+test("a tampered historical record is refused at startup and restore, not re-read per write", async () => {
+  await withDirectory(async (directory) => {
+    await appendAccountDeletionSuppression({ ...input, directory });
+    await appendAccountDeletionSuppression({ ...input, directory, userId: "second-user" });
+    const path = join(directory, entryName(1));
+    const record = JSON.parse(await readFile(path, "utf8"));
+    record.requestedAt = "2026-11-27T03:00:00.000Z";
+    await writeFile(path, JSON.stringify(record));
+    // The hot path trusts the chain it verified and only touches its own record.
+    await appendAccountDeletionSuppression({ ...input, directory, userId: "second-user" });
+    // A restarted process (startup verification), a backup and a restore all refuse.
+    const restarted = await runNode([
+      "--input-type=module",
+      "-e",
+      `import { verifyAccountDeletionRegister } from ${JSON.stringify(moduleUrl)};
+       await verifyAccountDeletionRegister(${JSON.stringify(directory)});`,
+    ]);
+    assert.notEqual(restarted.code, 0);
+    await assert.rejects(() => readAccountDeletionRegister(directory));
+    await assert.rejects(() => verifyAccountDeletionRegister(directory));
+    await assert.rejects(() =>
+      appendAccountDeletionSuppression({ ...input, directory, userId: "second-user" }),
+    );
+  });
+});
+
+test("a register rolled back under a running process is refused at the next append", async () => {
+  await withDirectory(async (directory) => {
+    await appendAccountDeletionSuppression({ ...input, directory });
+    await appendAccountDeletionSuppression({ ...input, directory, userId: "second-user" });
+    // A volume snapshot from before record 2 is put back while the worker runs.
+    await rm(join(directory, entryName(2)));
+    await assert.rejects(
+      () => appendAccountDeletionSuppression({ ...input, directory, userId: "third-user" }),
+      /ENOENT|changed/,
+    );
+    // The chain is verified again (and refused by restore readers only if broken).
+    await appendAccountDeletionSuppression({ ...input, directory, userId: "third-user" });
+    const snapshot = await readAccountDeletionRegister(directory);
+    assert.equal(snapshot.records.length, 2);
+    assert.equal(snapshot.records[1].subjectHash, accountDeletionSubjectHash("third-user"));
+  });
+});
+
+test("an append whose directory is swapped mid-operation does not report success", async () => {
+  await withDirectory(async (root) => {
+    const directory = join(root, "register");
+    await mkdir(directory, { mode: 0o700 });
+    await appendAccountDeletionSuppression({ ...input, directory });
+    const handle = await open(directory);
+    const prototype = Object.getPrototypeOf(handle);
+    await handle.close();
+    const originalSync = prototype.sync;
+    let swapped = false;
+    // An idempotent retry has synced its record when the path is renamed away
+    // and replaced: the directory fsync now lands on the old directory, so the
+    // retry cannot claim the record is durable where the path points.
+    const syncMock = mock.method(prototype, "sync", async function () {
+      const isDirectory = (await this.stat()).isDirectory();
+      await originalSync.call(this);
+      if (!isDirectory && !swapped) {
+        swapped = true;
+        await rename(directory, join(root, "original"));
+        await mkdir(directory, { mode: 0o700 });
+      }
+    });
+    try {
+      await assert.rejects(
+        () => appendAccountDeletionSuppression({ ...input, directory }),
+        /replaced/,
+      );
+      assert.ok(swapped);
+    } finally {
+      syncMock.mock.restore();
+    }
+  });
+});
+
+test("a directory swapped away and back mid-append still gets the record it acknowledges", {
+  skip: process.platform !== "linux" && "descriptor anchoring uses /proc/self/fd",
+}, async () => {
+  await withDirectory(async (root) => {
+    const directory = join(root, "register");
+    await mkdir(directory, { mode: 0o700 });
+    await appendAccountDeletionSuppression({ ...input, directory });
+    const handle = await open(directory);
+    const prototype = Object.getPrototypeOf(handle);
+    await handle.close();
+    const originalSync = prototype.sync;
+    const steps = [];
+    // The staged record is synced, then the path is swapped to an empty
+    // replacement B; the original A is put back before the final identity
+    // check. Every operation must still have happened in A.
+    const syncMock = mock.method(prototype, "sync", async function () {
+      const isDirectory = (await this.stat()).isDirectory();
+      await originalSync.call(this);
+      if (!isDirectory && steps.length === 0) {
+        await rename(directory, join(root, "original"));
+        await mkdir(directory, { mode: 0o700 });
+        steps.push("swapped");
+      } else if (isDirectory && steps.length === 1) {
+        await rename(directory, join(root, "replacement"));
+        await rename(join(root, "original"), directory);
+        steps.push("restored");
+      }
+    });
+    try {
+      await appendAccountDeletionSuppression({ ...input, directory, userId: "second-user" });
+    } finally {
+      syncMock.mock.restore();
+    }
+    assert.deepEqual(steps, ["swapped", "restored"]);
+    assert.deepEqual(await readdir(join(root, "replacement")), []);
+    const snapshot = await readAccountDeletionRegister(directory);
+    assert.deepEqual(
+      snapshot.records.map((record) => record.subjectHash),
+      [input.userId, "second-user"].map(accountDeletionSubjectHash),
+    );
+  });
+});
+
+test("a replaced register directory is verified again before the next append", async () => {
+  await withDirectory(async (root) => {
+    const directory = join(root, "register");
+    await mkdir(directory, { mode: 0o700 });
+    await appendAccountDeletionSuppression({ ...input, directory });
+    await rename(directory, join(root, "old"));
+    await mkdir(directory, { mode: 0o700 });
+    await writeFile(join(directory, "000000000002.json"), "{}", { mode: 0o600 });
+    await assert.rejects(
+      () => appendAccountDeletionSuppression({ ...input, directory }),
+      /sequence gap|Invalid|Unsupported/,
+    );
+  });
+});
+
+/**
+ * Crash a separate appender (SIGKILL) at the named point, using the real
+ * module and filesystem; only the kill is injected.
+ */
+const crashElsewhere = (directory, userId, point) =>
+  runNode([
+    "--input-type=module",
+    "-e",
+    `import { open } from "node:fs/promises";
+     import { appendAccountDeletionSuppression as append } from ${JSON.stringify(moduleUrl)};
+     const handle = await open(${JSON.stringify(directory)});
+     const prototype = Object.getPrototypeOf(handle);
+     await handle.close();
+     const sync = prototype.sync;
+     prototype.sync = async function () {
+       const directory = (await this.stat()).isDirectory();
+       if (${JSON.stringify(point)} === "before-link" && !directory) {
+         await sync.call(this);
+         process.kill(process.pid, "SIGKILL");
+       }
+       if (${JSON.stringify(point)} === "after-link" && directory) process.kill(process.pid, "SIGKILL");
+       return sync.call(this);
+     };
+     await append({ directory: ${JSON.stringify(directory)}, userId: ${JSON.stringify(userId)},
+       requestedAt: new Date(${JSON.stringify(requestedAt.toISOString())}),
+       now: new Date(${JSON.stringify(requestedAt.toISOString())}) });`,
+  ]);
+
+test("an appender killed after writing its record leaves a register every process can extend", async () => {
+  for (const point of ["before-link", "after-link"]) {
+    await withDirectory(async (directory) => {
+      // This process verified the chain before the other appender crashed.
+      await appendAccountDeletionSuppression({ ...input, directory, userId: "before-crash" });
+      const crashed = await crashElsewhere(directory, "crashed-subject", point);
+      assert.equal(crashed.code, null, point);
+      const names = await readdir(directory);
+      if (point === "before-link") {
+        // Staged and synced but never linked: an ignored staging file, no record.
+        assert.equal(names.filter((name) => name.startsWith(".pending-")).length, 1, point);
+        assert.equal((await readAccountDeletionRegister(directory)).records.length, 1, point);
+      } else {
+        // Linked, then killed before the directory sync: committed record 2.
+        assert.equal((await readAccountDeletionRegister(directory)).records.length, 2, point);
+      }
+      // The surviving process retries the crashed subject idempotently (or
+      // records it, if it never linked) and keeps extending the same chain.
+      await appendAccountDeletionSuppression({ ...input, directory, userId: "crashed-subject" });
+      await appendAccountDeletionSuppression({ ...input, directory, userId: "after-crash" });
+      const snapshot = await readAccountDeletionRegister(directory);
+      assert.deepEqual(
+        snapshot.records.map((record) => record.subjectHash),
+        ["before-crash", "crashed-subject", "after-crash"].map(accountDeletionSubjectHash),
+        point,
+      );
+      assertAccountDeletionRegisterHead(snapshot, snapshot.head);
+      // A restarted process verifies the same head and appends after it.
+      const restarted = await appendElsewhere(directory, "restarted");
+      assert.equal(restarted.code, 0, restarted.stderr);
+      assert.equal((await readAccountDeletionRegister(directory)).records.length, 4, point);
     });
   }
 });

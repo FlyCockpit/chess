@@ -42,6 +42,8 @@ describe("runner claim surface budgets", () => {
     const limiters = await import("./rate-limit");
     for (const [name, prefix, points, duration] of [
       ["runnerClaimBeginLimiter", "rl:runner-claim-begin", 20, 3600],
+      // At most five pending claims per IP bucket within one 10-minute claim lifetime.
+      ["runnerClaimPendingIpLimiter", "rl:runner-claim-pending-ip", 5, 600],
       ["runnerClaimPollLimiter", "rl:runner-claim-poll", 1200, 60],
       ["runnerClaimExchangeLimiter", "rl:runner-claim-exchange", 120, 60],
     ] as const) {

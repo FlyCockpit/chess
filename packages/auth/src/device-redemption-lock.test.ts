@@ -306,6 +306,7 @@ describe("browser device approval", () => {
         id: data.session?.[0]?.id,
         userId: "u1",
         expiresAt: { gt: expect.any(Date) },
+        impersonatedBy: null,
         user: { deletionRequestedAt: null },
       },
       select: { id: true },
@@ -332,6 +333,18 @@ describe("browser device approval", () => {
       expect((await approve()).status).toBe(401);
       expect(data.deviceCode?.[0]?.status).toBe("pending");
     }
+  });
+
+  it("refuses an impersonated session found by the locked lookup", async () => {
+    const { approve, data } = await approvalFixture();
+    // The session row became an impersonation session (or the cookie was one
+    // all along): only the locked `impersonatedBy: null` filter decides.
+    tx.session.findFirst.mockImplementationOnce(
+      async ({ where }: { where: { impersonatedBy?: null } }) =>
+        where.impersonatedBy === null ? null : { id: "impersonated-session" },
+    );
+    expect((await approve()).status).toBe(401);
+    expect(data.deviceCode?.[0]?.status).toBe("pending");
   });
 });
 

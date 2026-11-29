@@ -5,9 +5,64 @@ import type { Context } from "hono";
 import { isPrivateIp } from "./private-ip.js";
 
 /**
- * Resolve the client IP for an anonymous request. This is the rate-limit key
- * (and the `clientIp` on the oRPC context) for traffic that isn't tied to a
- * user id (sign-in, OTP, CLI, anonymous budgets).
+ * Resolve the client's rate-limit bucket for an anonymous request: the client
+ * address from {@link resolveClientAddress}, normalized by {@link clientIpKey}
+ * (IPv4 unchanged, IPv4-mapped IPv6 as IPv4, other IPv6 as its /64 network
+ * address). This is the key (and the `clientIp` on the oRPC context) for every
+ * IP-keyed limiter and budget: traffic that isn't tied to a user id (sign-up,
+ * sign-in, OTP, CLI, runner claims, anonymous budgets).
+ */
+export function resolveClientIp(c: Context): string {
+  return clientIpKey(resolveClientAddress(c));
+}
+
+/**
+ * The bucket one client address is limited in. One IPv6 subscriber is
+ * normally handed a whole /64 (or more), and every address in it is theirs to
+ * use, so keying on the full address would give each of them 2^64 fresh
+ * budgets. The /64 network address is itself a valid IPv6 literal, so callers
+ * that check `isIP` keep working. IPv4-mapped IPv6 (`::ffff:1.2.3.4`, what a
+ * dual-stack socket reports for an IPv4 peer) is the IPv4 client itself.
+ * Anything that is not an IP literal (`"unknown"`) is returned unchanged.
+ */
+export function clientIpKey(address: string): string {
+  const version = isIP(address);
+  if (version !== 6) return address;
+  const groups = expandIpv6(address.split("%")[0] ?? address);
+  if (!groups) return address;
+  const mapped =
+    groups.slice(0, 5).every((group) => group === 0) &&
+    groups[5] === 0xffff &&
+    `${(groups[6] ?? 0) >> 8}.${(groups[6] ?? 0) & 0xff}.${(groups[7] ?? 0) >> 8}.${(groups[7] ?? 0) & 0xff}`;
+  if (mapped) return mapped;
+  return `${groups
+    .slice(0, 4)
+    .map((group) => group.toString(16))
+    .join(":")}::`;
+}
+
+/** Eight 16-bit groups of a valid IPv6 literal (with or without an embedded IPv4 tail). */
+function expandIpv6(address: string): number[] | null {
+  let text = address.toLowerCase();
+  const tail = /(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(text);
+  if (tail) {
+    const [a, b, c, d] = tail.slice(1).map(Number) as [number, number, number, number];
+    text = `${text.slice(0, tail.index)}${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`;
+  }
+  const [head = "", rest] = text.split("::");
+  const left = head ? head.split(":") : [];
+  const right = rest ? rest.split(":") : [];
+  const missing = 8 - left.length - right.length;
+  if (rest === undefined ? missing !== 0 : missing < 1) return null;
+  const groups = [...left, ...Array<string>(rest === undefined ? 0 : missing).fill("0"), ...right];
+  const parsed = groups.map((group) => Number.parseInt(group, 16));
+  return parsed.length === 8 && parsed.every((group) => Number.isInteger(group)) ? parsed : null;
+}
+
+/**
+ * Resolve the client address for an anonymous request (unnormalized). Rate
+ * limits key on {@link resolveClientIp} instead; this exact address is only
+ * for audit records.
  *
  * `X-Forwarded-For` is `<client-supplied>, <appended by hop 1>, <hop 2>, ...`.
  * Everything a client sends is forgeable; each trusted proxy APPENDS the
@@ -36,7 +91,7 @@ import { isPrivateIp } from "./private-ip.js";
  * selected entry is not an IP literal, the request did not arrive through the
  * configured proxies and is keyed on the socket peer instead.
  */
-export function resolveClientIp(c: Context): string {
+export function resolveClientAddress(c: Context): string {
   const socket = getConnInfo(c).remote.address || "unknown";
   const header = c.req.header("x-forwarded-for");
   const hops = env.TRUST_PROXY_HOPS ?? 0;

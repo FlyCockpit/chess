@@ -74,7 +74,12 @@
         }
       },
       "deploy": {
-        "replicas": 1
+        "replicas": 1,
+        "resources": {
+          "limits": {
+            "memory": "1536M"
+          }
+        }
       },
       "build": {
         "context": "https://github.com/FlyCockpit/chess.git#${CHESS_COMMIT:?set the approved full 40-character Git SHA}",
@@ -93,7 +98,7 @@
         "CHESS_HOSTED_ENABLED": "${CHESS_HOSTED_ENABLED:-false}",
         "CHESS_USER_MATCHES_ENABLED": "${CHESS_USER_MATCHES_ENABLED:-false}",
         "CHESS_PROVIDER_KEY_SECRET": "${CHESS_PROVIDER_KEY_SECRET:?set the shared 64-hex encryption secret}",
-        "CHESS_RUN_CONCURRENCY": "512",
+        "CHESS_RUN_CONCURRENCY": "32",
         "CHESS_ENGINE_POOL_SIZE": "2",
         "CHESS_QUEUE_MAX": "200",
         "CHESS_USER_DAILY_MATCHES": "20",
@@ -170,7 +175,12 @@
         }
       },
       "deploy": {
-        "replicas": 1
+        "replicas": 1,
+        "resources": {
+          "limits": {
+            "memory": "2048M"
+          }
+        }
       },
       "build": {
         "context": "https://github.com/FlyCockpit/chess.git#${CHESS_COMMIT:?set the approved full 40-character Git SHA}",
@@ -189,11 +199,11 @@
         "CHESS_HOSTED_ENABLED": "${CHESS_HOSTED_ENABLED:-false}",
         "CHESS_USER_MATCHES_ENABLED": "${CHESS_USER_MATCHES_ENABLED:-false}",
         "CHESS_PROVIDER_KEY_SECRET": "${CHESS_PROVIDER_KEY_SECRET:?set the shared 64-hex encryption secret}",
-        "CHESS_RUN_CONCURRENCY": "512",
+        "CHESS_RUN_CONCURRENCY": "32",
         "CHESS_ENGINE_POOL_SIZE": "2",
         "CHESS_QUEUE_MAX": "200",
         "CHESS_USER_DAILY_MATCHES": "20",
-        "DATABASE_POOL_MAX": "10",
+        "DATABASE_POOL_MAX": "34",
         "BACKUP_ENABLED": "true",
         "BACKUP_MAX_AGE_HOURS": "26",
         "SMTP_HOST": "${SMTP_HOST:?set the verified relay hostname}",

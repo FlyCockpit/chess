@@ -145,6 +145,12 @@ export async function mintCliCredentialForSession<T>(
               id: session.sessionId,
               userId: session.userId,
               expiresAt: { gt: new Date() },
+              // An impersonating admin acts as the user only until they stop;
+              // a CLI credential minted then would outlive the impersonation
+              // (stop-impersonating and the demotion sweep delete only
+              // sessions with `impersonatedBy`), so it is refused like a
+              // revoked session.
+              impersonatedBy: null,
               user: { deletionRequestedAt: null },
             },
             select: { id: true },
@@ -305,7 +311,10 @@ export function lockedDeviceAuthorization(
       ...plugin.endpoints,
       deviceApprove: createAuthEndpoint(approve.path, approve.options, async (ctx) => {
         const session = await getAuthoritativeSessionFromCtx(ctx);
-        if (!session) throw new APIError("UNAUTHORIZED");
+        // An impersonated session never approves: the device session it would
+        // mint carries no `impersonatedBy` and would outlive the impersonation.
+        // The locked re-check in mintCliCredentialForSession enforces the same.
+        if (!session || session.session.impersonatedBy) throw new APIError("UNAUTHORIZED");
         try {
           // Approval authorizes a future credential: reuse this app's existing
           // mint fence instead of adding a second implementation of the lock.

@@ -75,6 +75,10 @@ const cliIpBudget = rpcRateFamily({ points: 300, windowSeconds: 60 });
 const runnerWsConnectIpBudget = rpcRateFamily({ points: 240, windowSeconds: 60 });
 const runnerWsConnectMachineBudget = rpcRateFamily({ points: 12, windowSeconds: 60 });
 const runnerClaimBeginBudget = rpcRateFamily({ points: 20, windowSeconds: 3600 });
+// One claim lifetime (RUNNER_CLAIM_LIFETIME_MS, 10 minutes): at most this many
+// pending claims per client IP bucket, so a few addresses cannot fill the
+// global 1,000-row claim cap for everyone.
+const runnerClaimPendingIpBudget = rpcRateFamily({ points: 5, windowSeconds: 600 });
 const runnerClaimPollBudget = rpcRateFamily({ points: 1200, windowSeconds: 60 });
 const runnerClaimExchangeBudget = rpcRateFamily({ points: 120, windowSeconds: 60 });
 const cliDownloadBudget = rpcRateFamily({ points: 20, windowSeconds: 60 });
@@ -580,6 +584,11 @@ export const runnerWsConnectMachineLimiter = createSurfaceLimiter(
 export const runnerClaimBeginLimiter = createSurfaceLimiter(
   "runner-claim-begin",
   runnerClaimBeginBudget,
+  { insurance: false },
+);
+export const runnerClaimPendingIpLimiter = createSurfaceLimiter(
+  "runner-claim-pending-ip",
+  runnerClaimPendingIpBudget,
   { insurance: false },
 );
 export const runnerClaimPollLimiter = createSurfaceLimiter(

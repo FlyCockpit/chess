@@ -93,7 +93,9 @@ so delayed requests cannot retain a physically erased actor in a peer's session.
 
 Runner enrollment uses a per-run claim/exchange surface. Anonymous POSTs to
 `/api/cli/runner/begin`, `/poll` and `/exchange` have independent fail-closed IP
-budgets, strict bounded bodies and no cookie/bearer fallback. Begin stores
+budgets, strict bounded bodies and no cookie/bearer fallback. Begin also has a
+fail-closed per-IP pending cap of five claims per ten-minute claim lifetime, so
+a few addresses cannot fill the global claim cap. Begin stores
 separate purpose-bound link/proof digests with a ten-minute expiry; pending
 and retained recovery rows have a global cap and bounded expiration cleanup.
 Only the originating CLI's high-entropy proof can poll claimant identity or

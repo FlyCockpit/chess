@@ -176,11 +176,13 @@ RUN rm -rf node_modules/.pnpm/typescript@* node_modules/.pnpm/@typescript+typesc
 FROM base AS runner
 
 ENV NODE_ENV=production
-# Default Node heap cap so the worker behaves predictably on small hosts.
-# Deploy-time env always wins (`docker run -e NODE_OPTIONS=…` / the
-# orchestrator's env panel). Size the container's memory LIMIT well above
-# this cap — the chess engine also allocates memory outside the V8 heap.
-ENV NODE_OPTIONS="--max-old-space-size=256"
+# Default Node heap cap, sized with the default CHESS_RUN_CONCURRENCY (32):
+# 256 MB for the process plus 16 MB per match in the worst case (docs/deployment.md
+# § Sizing hosted chess). Raise both together. Deploy-time env always wins
+# (`docker run -e NODE_OPTIONS=…` / the orchestrator's env panel). Size the
+# container's memory LIMIT well above this cap — the Stockfish processes and
+# Node itself also allocate memory outside the V8 heap.
+ENV NODE_OPTIONS="--max-old-space-size=768"
 WORKDIR /app
 
 # Copy workspace config (pnpm --filter reads it at runtime)

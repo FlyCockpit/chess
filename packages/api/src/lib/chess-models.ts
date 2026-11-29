@@ -62,12 +62,19 @@ function splitName(id: string, raw: string | undefined) {
     : { provider: slug, name: label };
 }
 
+/** What the worker bills a model at: per-token quotes rounded UP to micro-USD per million tokens. */
+export type BillingRate = { inputMicrosPerMillion: number; outputMicrosPerMillion: number };
+
 export function parseCatalog(body: unknown): CatalogModel[] {
+  return parseCatalogEntries(body).map((entry) => entry.model);
+}
+
+function parseCatalogEntries(body: unknown): { model: CatalogModel; rate: BillingRate }[] {
   const data =
     typeof body === "object" && body !== null && "data" in body && Array.isArray(body.data)
       ? body.data
       : [];
-  const models: CatalogModel[] = [];
+  const models: { model: CatalogModel; rate: BillingRate }[] = [];
   for (const raw of data.slice(0, MAX_MODELS)) {
     const entry = entrySchema.safeParse(raw);
     if (!entry.success) continue;
@@ -78,7 +85,7 @@ export function parseCatalog(body: unknown): CatalogModel[] {
     const completion = price(pricing?.completion);
     if (prompt === null || completion === null) continue;
     const contextLength = entry.data.context_length;
-    models.push({
+    const model: CatalogModel = {
       id,
       ...splitName(id, entry.data.name),
       contextLength:
@@ -91,10 +98,19 @@ export function parseCatalog(body: unknown): CatalogModel[] {
       completionPerMillion: Math.round(completion * 1e6 * 1e6) / 1e6,
       tools: supported_parameters?.includes("tools") ?? false,
       protocol: protocolForModel(id),
+    };
+    models.push({
+      model,
+      // Unlike the display price above, never rounded down: budgets reserve with these.
+      rate: {
+        inputMicrosPerMillion: Math.ceil(prompt * 1e12),
+        outputMicrosPerMillion: Math.ceil(completion * 1e12),
+      },
     });
   }
   return models.sort(
-    (a, b) => a.provider.localeCompare(b.provider) || a.name.localeCompare(b.name),
+    (a, b) =>
+      a.model.provider.localeCompare(b.model.provider) || a.model.name.localeCompare(b.model.name),
   );
 }
 
@@ -104,6 +120,8 @@ type CacheState = {
   inflight: Promise<ModelCatalog> | null;
 };
 const cache: CacheState = { value: null, expiresAt: 0, inflight: null };
+/** Billing rates of each fetched (never stale-marked) catalog object. */
+const billingRates = new WeakMap<ModelCatalog, Map<string, BillingRate>>();
 
 /** Passive trusted snapshot for erasure; never refresh or wait on upstream IO. */
 export function getCachedModelCatalog(): ModelCatalog | null {
@@ -122,9 +140,15 @@ async function fetchCatalog(fetcher: typeof fetch): Promise<ModelCatalog> {
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });
   if (!response.ok) throw new Error(`Model catalog responded ${response.status}`);
-  const models = parseCatalog(await response.json());
-  if (models.length === 0) throw new Error("Model catalog is empty");
-  return { models, fetchedAt: new Date().toISOString(), stale: false };
+  const entries = parseCatalogEntries(await response.json());
+  if (entries.length === 0) throw new Error("Model catalog is empty");
+  const catalog = {
+    models: entries.map((entry) => entry.model),
+    fetchedAt: new Date().toISOString(),
+    stale: false,
+  };
+  billingRates.set(catalog, new Map(entries.map((entry) => [entry.model.id, entry.rate])));
+  return catalog;
 }
 
 /** The cached catalog; throws only when no copy has ever been fetched. */
@@ -157,4 +181,30 @@ export async function getModelCatalog(
     }
     throw error;
   }
+}
+
+/**
+ * The catalog a paid run is priced from: the same cached copy as the picker,
+ * but only while it is fresh (fetched within the TTL). A stale copy kept after
+ * a failed refresh is fine to display and never prices spending, so a run then
+ * fails before any request instead of reserving at old prices. A model the
+ * cached copy lacks (newly listed since this process fetched, while the
+ * server's picker already offers it) refetches once, coalesced with any
+ * refresh in flight; a model still missing then cannot run.
+ */
+export async function getBillingModelCatalog(
+  modelIds: readonly string[] = [],
+  now = Date.now(),
+  fetcher: typeof fetch = fetch,
+): Promise<{ models: Map<string, CatalogModel>; rates: Map<string, BillingRate> }> {
+  let catalog = await getModelCatalog(now, fetcher);
+  if (!catalog.stale && modelIds.some((id) => !billingRates.get(catalog)?.has(id))) {
+    if (cache.value === catalog) cache.expiresAt = 0;
+    catalog = await getModelCatalog(now, fetcher);
+  }
+  const rates = billingRates.get(catalog);
+  const age = now - Date.parse(catalog.fetchedAt);
+  if (catalog.stale || !rates || !(age >= -60_000 && age <= CATALOG_TTL_MS))
+    throw new Error("Model catalog is stale");
+  return { models: new Map(catalog.models.map((model) => [model.id, model])), rates };
 }

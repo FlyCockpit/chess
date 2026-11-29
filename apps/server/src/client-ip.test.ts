@@ -29,7 +29,7 @@ vi.mock("rate-limiter-flexible", async (importOriginal) => {
   return { ...original, RateLimiterRedis: original.RateLimiterMemory };
 });
 
-const { resolveClientIp } = await import("./client-ip.js");
+const { clientIpKey, resolveClientAddress, resolveClientIp } = await import("./client-ip.js");
 const { createRateLimiterMiddleware } = await import("./rate-limit.js");
 
 function ctx(opts: {
@@ -50,20 +50,20 @@ function ctx(opts: {
 const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
 afterEach(() => warn.mockClear());
 
-describe("resolveClientIp (TRUST_PROXY_HOPS = 0, the default)", () => {
+describe("resolveClientAddress (TRUST_PROXY_HOPS = 0, the default)", () => {
   beforeEach(() => {
     mockEnv.TRUST_PROXY_HOPS = 0;
   });
 
   it("uses the loopback socket peer in local dev (no X-Forwarded-For)", () => {
-    expect(resolveClientIp(ctx({ socket: "127.0.0.1" }))).toBe("127.0.0.1");
+    expect(resolveClientAddress(ctx({ socket: "127.0.0.1" }))).toBe("127.0.0.1");
   });
 
   it("ignores a spoofed X-Forwarded-For from a LAN client", () => {
     // A private-network caller must not pick its own bucket by sending a
     // public-looking X-Forwarded-For. With no trusted proxy it keys on the
     // socket.
-    expect(resolveClientIp(ctx({ socket: "192.168.1.20", xff: "203.0.113.9" }))).toBe(
+    expect(resolveClientAddress(ctx({ socket: "192.168.1.20", xff: "203.0.113.9" }))).toBe(
       "192.168.1.20",
     );
     expect(
@@ -72,22 +72,22 @@ describe("resolveClientIp (TRUST_PROXY_HOPS = 0, the default)", () => {
   });
 
   it("ignores a forged header on a bare public deployment", () => {
-    expect(resolveClientIp(ctx({ socket: "198.51.100.50", xff: "203.0.113.1" }))).toBe(
+    expect(resolveClientAddress(ctx({ socket: "198.51.100.50", xff: "203.0.113.1" }))).toBe(
       "198.51.100.50",
     );
   });
 
   it("treats an unset value like 0 (no heuristic, no leftmost-entry fallback)", () => {
     mockEnv.TRUST_PROXY_HOPS = undefined;
-    expect(resolveClientIp(ctx({ socket: "10.0.0.5", xff: "10.0.0.9" }))).toBe("10.0.0.5");
-    expect(resolveClientIp(ctx({ socket: "10.0.0.5", xff: "203.0.113.9, 198.51.100.7" }))).toBe(
-      "10.0.0.5",
-    );
+    expect(resolveClientAddress(ctx({ socket: "10.0.0.5", xff: "10.0.0.9" }))).toBe("10.0.0.5");
+    expect(
+      resolveClientAddress(ctx({ socket: "10.0.0.5", xff: "203.0.113.9, 198.51.100.7" })),
+    ).toBe("10.0.0.5");
   });
 
   it("keys every client on the proxy when a proxy exists but hops is 0 (shared bucket)", () => {
-    expect(resolveClientIp(ctx({ socket: "10.0.0.2", xff: "198.51.100.7" }))).toBe("10.0.0.2");
-    expect(resolveClientIp(ctx({ socket: "10.0.0.2", xff: "198.51.100.8" }))).toBe("10.0.0.2");
+    expect(resolveClientAddress(ctx({ socket: "10.0.0.2", xff: "198.51.100.7" }))).toBe("10.0.0.2");
+    expect(resolveClientAddress(ctx({ socket: "10.0.0.2", xff: "198.51.100.8" }))).toBe("10.0.0.2");
   });
 
   it("warns once when a private peer sends X-Forwarded-For (an uncounted proxy)", async () => {
@@ -105,18 +105,22 @@ describe("resolveClientIp (TRUST_PROXY_HOPS = 0, the default)", () => {
   });
 
   it("returns 'unknown' when there is no socket peer", () => {
-    expect(resolveClientIp(ctx({ socket: "", xff: "203.0.113.9" }))).toBe("unknown");
+    expect(resolveClientAddress(ctx({ socket: "", xff: "203.0.113.9" }))).toBe("unknown");
   });
 });
 
-describe("resolveClientIp (TRUST_PROXY_HOPS = 1, one reverse proxy)", () => {
+describe("resolveClientAddress (TRUST_PROXY_HOPS = 1, one reverse proxy)", () => {
   beforeEach(() => {
     mockEnv.TRUST_PROXY_HOPS = 1;
   });
 
   it("returns the client address appended by the proxy", () => {
-    expect(resolveClientIp(ctx({ socket: "10.0.0.2", xff: "198.51.100.7" }))).toBe("198.51.100.7");
-    expect(resolveClientIp(ctx({ socket: "10.0.0.2", xff: "2001:db8::5" }))).toBe("2001:db8::5");
+    expect(resolveClientAddress(ctx({ socket: "10.0.0.2", xff: "198.51.100.7" }))).toBe(
+      "198.51.100.7",
+    );
+    expect(resolveClientAddress(ctx({ socket: "10.0.0.2", xff: "2001:db8::5" }))).toBe(
+      "2001:db8::5",
+    );
   });
 
   it("is not fooled by entries the client prepended", () => {
@@ -127,18 +131,18 @@ describe("resolveClientIp (TRUST_PROXY_HOPS = 1, one reverse proxy)", () => {
 
   it("keys a LAN client behind the proxy on its own address, not its spoofed header", () => {
     // LAN client 192.168.1.20 sends XFF 203.0.113.9; the proxy appends 192.168.1.20.
-    expect(resolveClientIp(ctx({ socket: "10.0.0.2", xff: "203.0.113.9, 192.168.1.20" }))).toBe(
-      "192.168.1.20",
-    );
+    expect(
+      resolveClientAddress(ctx({ socket: "10.0.0.2", xff: "203.0.113.9, 192.168.1.20" })),
+    ).toBe("192.168.1.20");
   });
 
   it("falls back to the socket peer, never the leftmost entry, when the chain is too short", () => {
     // A direct caller bypassing the proxy sends no header: key on its socket.
-    expect(resolveClientIp(ctx({ socket: "192.168.1.20" }))).toBe("192.168.1.20");
+    expect(resolveClientAddress(ctx({ socket: "192.168.1.20" }))).toBe("192.168.1.20");
     mockEnv.TRUST_PROXY_HOPS = 2;
-    expect(resolveClientIp(ctx({ socket: "10.0.0.2", xff: "203.0.113.9" }))).toBe("10.0.0.2");
+    expect(resolveClientAddress(ctx({ socket: "10.0.0.2", xff: "203.0.113.9" }))).toBe("10.0.0.2");
     mockEnv.TRUST_PROXY_HOPS = 9;
-    expect(resolveClientIp(ctx({ socket: "10.0.0.2", xff: "203.0.113.9" }))).toBe("10.0.0.2");
+    expect(resolveClientAddress(ctx({ socket: "10.0.0.2", xff: "203.0.113.9" }))).toBe("10.0.0.2");
   });
 
   it("falls back to the socket peer when the trusted entry is malformed", () => {
@@ -157,31 +161,35 @@ describe("resolveClientIp (TRUST_PROXY_HOPS = 1, one reverse proxy)", () => {
       "1.2.3.4,,",
     ]) {
       const expected = xff === "1.2.3.4,," ? "1.2.3.4" : "10.0.0.2";
-      expect(resolveClientIp(ctx({ socket: "10.0.0.2", xff })), xff).toBe(expected);
+      expect(resolveClientAddress(ctx({ socket: "10.0.0.2", xff })), xff).toBe(expected);
     }
   });
 
   it("strips a proxy-appended port from the selected entry before validating it", () => {
     // IPv4 with a port (Azure Application Gateway's default format).
-    expect(resolveClientIp(ctx({ socket: "10.0.0.2", xff: "203.0.113.9:5678" }))).toBe(
+    expect(resolveClientAddress(ctx({ socket: "10.0.0.2", xff: "203.0.113.9:5678" }))).toBe(
       "203.0.113.9",
     );
-    expect(resolveClientIp(ctx({ socket: "10.0.0.2", xff: "8.8.8.8:1, 198.51.100.7:443" }))).toBe(
-      "198.51.100.7",
-    );
+    expect(
+      resolveClientAddress(ctx({ socket: "10.0.0.2", xff: "8.8.8.8:1, 198.51.100.7:443" })),
+    ).toBe("198.51.100.7");
     // Bracketed IPv6, with and without a port.
-    expect(resolveClientIp(ctx({ socket: "10.0.0.2", xff: "[2001:db8::1]:5678" }))).toBe(
+    expect(resolveClientAddress(ctx({ socket: "10.0.0.2", xff: "[2001:db8::1]:5678" }))).toBe(
       "2001:db8::1",
     );
-    expect(resolveClientIp(ctx({ socket: "10.0.0.2", xff: "[2001:db8::5]" }))).toBe("2001:db8::5");
+    expect(resolveClientAddress(ctx({ socket: "10.0.0.2", xff: "[2001:db8::5]" }))).toBe(
+      "2001:db8::5",
+    );
   });
 
   it("leaves a bare IPv6 literal alone, even when its last group looks like a port", () => {
-    expect(resolveClientIp(ctx({ socket: "10.0.0.2", xff: "2001:db8::1" }))).toBe("2001:db8::1");
-    expect(resolveClientIp(ctx({ socket: "10.0.0.2", xff: "2001:db8::5678" }))).toBe(
+    expect(resolveClientAddress(ctx({ socket: "10.0.0.2", xff: "2001:db8::1" }))).toBe(
+      "2001:db8::1",
+    );
+    expect(resolveClientAddress(ctx({ socket: "10.0.0.2", xff: "2001:db8::5678" }))).toBe(
       "2001:db8::5678",
     );
-    expect(resolveClientIp(ctx({ socket: "10.0.0.2", xff: "::ffff:1.2.3.4" }))).toBe(
+    expect(resolveClientAddress(ctx({ socket: "10.0.0.2", xff: "::ffff:1.2.3.4" }))).toBe(
       "::ffff:1.2.3.4",
     );
   });
@@ -200,13 +208,15 @@ describe("resolveClientIp (TRUST_PROXY_HOPS = 1, one reverse proxy)", () => {
 // counts as the one hop that wrote the trusted entry; a proxy behind it adds a
 // second. Documented in:
 // docs/deployment.md § Home server behind a Cloudflare Tunnel
-describe("resolveClientIp behind a Cloudflare Tunnel", () => {
+describe("resolveClientAddress behind a Cloudflare Tunnel", () => {
   it("cloudflared -> server: 1 hop keys on the visitor the edge appended", () => {
     mockEnv.TRUST_PROXY_HOPS = 1;
     // cloudflared as a Compose service (bridge peer) or on the host (loopback).
     for (const socket of ["172.18.0.5", "127.0.0.1", "::ffff:127.0.0.1"]) {
-      expect(resolveClientIp(ctx({ socket, xff: "198.51.100.7" })), socket).toBe("198.51.100.7");
-      expect(resolveClientIp(ctx({ socket, xff: "8.8.8.8, 198.51.100.7" })), socket).toBe(
+      expect(resolveClientAddress(ctx({ socket, xff: "198.51.100.7" })), socket).toBe(
+        "198.51.100.7",
+      );
+      expect(resolveClientAddress(ctx({ socket, xff: "8.8.8.8, 198.51.100.7" })), socket).toBe(
         "198.51.100.7",
       );
     }
@@ -215,11 +225,11 @@ describe("resolveClientIp behind a Cloudflare Tunnel", () => {
   it("ignores CF-Connecting-IP: only the counted X-Forwarded-For chain selects the key", () => {
     mockEnv.TRUST_PROXY_HOPS = 1;
     const headers = { "cf-connecting-ip": "203.0.113.200" };
-    expect(resolveClientIp(ctx({ socket: "172.18.0.5", xff: "198.51.100.7", headers }))).toBe(
+    expect(resolveClientAddress(ctx({ socket: "172.18.0.5", xff: "198.51.100.7", headers }))).toBe(
       "198.51.100.7",
     );
     // A direct caller (no tunnel) cannot pick its key with the Cloudflare header.
-    expect(resolveClientIp(ctx({ socket: "192.168.1.20", headers }))).toBe("192.168.1.20");
+    expect(resolveClientAddress(ctx({ socket: "192.168.1.20", headers }))).toBe("192.168.1.20");
   });
 
   it("cloudflared -> Traefik -> server: 2 hops when Traefik trusts cloudflared", () => {
@@ -230,7 +240,7 @@ describe("resolveClientIp behind a Cloudflare Tunnel", () => {
     ).toBe("198.51.100.7");
     // Traefik not trusting cloudflared replaces the chain with cloudflared's
     // address: the chain is too short, so every visitor shares the socket key.
-    expect(resolveClientIp(ctx({ socket: "10.0.1.3", xff: "10.0.1.9" }))).toBe("10.0.1.3");
+    expect(resolveClientAddress(ctx({ socket: "10.0.1.3", xff: "10.0.1.9" }))).toBe("10.0.1.3");
   });
 
   it("left at 0, keys every visitor on cloudflared and warns once", async () => {
@@ -253,7 +263,7 @@ describe("resolveClientIp behind a Cloudflare Tunnel", () => {
 describe("public Cloudflare proxy topology contract", () => {
   it.each(publicProxyFixtures)("$id", (fixture) => {
     mockEnv.TRUST_PROXY_HOPS = fixture.hops;
-    expect(resolveClientIp(ctx(fixture))).toBe(fixture.expectedClientIp);
+    expect(resolveClientAddress(ctx(fixture))).toBe(fixture.expectedClientIp);
   });
 
   it("keeps two visitors in separate anonymous buckets and cannot rotate a bucket with forged headers", async () => {
@@ -287,8 +297,8 @@ describe("public Cloudflare proxy topology contract", () => {
     expect(consume.mock.calls.map(([key]) => key)).toEqual([
       "198.51.100.7",
       "198.51.100.7",
-      "2001:db8::7",
-      "2001:db8::7",
+      "2001:db8:0:0::",
+      "2001:db8:0:0::",
     ]);
   });
 
@@ -296,8 +306,67 @@ describe("public Cloudflare proxy topology contract", () => {
     // This is why origin isolation and zone authentication are mandatory.
     // The resolver counts hops; it cannot enforce a firewall or authenticate TLS.
     mockEnv.TRUST_PROXY_HOPS = 2;
-    expect(resolveClientIp(ctx({ socket: "203.0.113.50", xff: "198.51.100.7, 192.0.2.10" }))).toBe(
-      "198.51.100.7",
+    expect(
+      resolveClientAddress(ctx({ socket: "203.0.113.50", xff: "198.51.100.7, 192.0.2.10" })),
+    ).toBe("198.51.100.7");
+  });
+});
+
+describe("clientIpKey (the IP-keyed limiter bucket)", () => {
+  it.each([
+    ["198.51.100.7", "198.51.100.7"],
+    ["127.0.0.1", "127.0.0.1"],
+    ["::ffff:198.51.100.7", "198.51.100.7"],
+    ["::FFFF:c633:6407", "198.51.100.7"],
+    ["0:0:0:0:0:ffff:198.51.100.7", "198.51.100.7"],
+    ["2001:db8:1:2:3:4:5:6", "2001:db8:1:2::"],
+    ["2001:DB8:1:2::ffff", "2001:db8:1:2::"],
+    ["2001:db8::1", "2001:db8:0:0::"],
+    ["2001:db8:a:b:c:d:1.2.3.4", "2001:db8:a:b::"],
+    ["64:ff9b::198.51.100.7", "64:ff9b:0:0::"],
+    ["fe80::1%eth0", "fe80:0:0:0::"],
+    ["::1", "0:0:0:0::"],
+    ["::", "0:0:0:0::"],
+    ["unknown", "unknown"],
+    ["not-an-ip", "not-an-ip"],
+  ])("%s -> %s", (address, key) => {
+    expect(clientIpKey(address)).toBe(key);
+  });
+
+  it("puts every address of one /64 in one bucket and the next /64 in another", () => {
+    const keys = new Set(
+      ["2001:db8:1:2::1", "2001:db8:1:2:ffff:ffff:ffff:ffff", "2001:db8:1:2:a::b"].map(clientIpKey),
     );
+    expect([...keys]).toEqual(["2001:db8:1:2::"]);
+    expect(clientIpKey("2001:db8:1:3::1")).not.toBe("2001:db8:1:2::");
+  });
+});
+
+describe("IPv6 clients are limited per /64", () => {
+  beforeEach(() => {
+    mockEnv.TRUST_PROXY_HOPS = 1;
+  });
+
+  it("resolveClientIp returns the /64 for a forwarded or socket IPv6 client; resolveClientAddress keeps the exact one", () => {
+    const forwarded = ctx({ socket: "10.0.0.2", xff: "[2001:db8:1:2::99]:443" });
+    expect(resolveClientIp(forwarded)).toBe("2001:db8:1:2::");
+    expect(resolveClientAddress(forwarded)).toBe("2001:db8:1:2::99");
+    mockEnv.TRUST_PROXY_HOPS = 0;
+    expect(resolveClientIp(ctx({ socket: "2001:db8:5:6::1" }))).toBe("2001:db8:5:6::");
+    expect(resolveClientIp(ctx({ socket: "::ffff:198.51.100.9" }))).toBe("198.51.100.9");
+  });
+
+  it("rotating the interface id inside one /64 does not reset the anonymous budget", async () => {
+    const limiter = new RateLimiterMemory({ keyPrefix: "v6-64", points: 2, duration: 60 });
+    const app = new Hono();
+    app.use("/*", createRateLimiterMiddleware(limiter, { failClosed: true }));
+    app.get("/ping", (c) => c.text("pong"));
+    const from = (address: string) =>
+      app.request("/ping", { headers: { "x-forwarded-for": address } });
+    mockGetConnInfo.mockReturnValue({ remote: { address: "10.0.0.2" } });
+    expect((await from("2001:db8:1:2::1")).status).toBe(200);
+    expect((await from("2001:db8:1:2::2")).status).toBe(200);
+    expect((await from("2001:db8:1:2:dead:beef:0:3")).status).toBe(429);
+    expect((await from("2001:db8:1:3::1")).status).toBe(200);
   });
 });

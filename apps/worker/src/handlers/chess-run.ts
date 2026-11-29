@@ -3,6 +3,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { sweepAccountDeletions } from "@cockpit-chess/api/lib/account-deletion-cleanup";
 import { chessRunJobId, chessTurnData } from "@cockpit-chess/api/lib/chess-human";
 import { withChessJobPublication } from "@cockpit-chess/api/lib/chess-jobs";
+import { getBillingModelCatalog } from "@cockpit-chess/api/lib/chess-models";
 import { reconcileRunnerMatches } from "@cockpit-chess/api/lib/chess-runner";
 import {
   chessStatsColumns,
@@ -24,7 +25,6 @@ import { isAdminRole } from "@cockpit-chess/auth/roles";
 import {
   beginHostedTurn,
   boardAt,
-  catalogOutputLimits,
   finishMatch,
   type MatchArchive,
   playHostedHumanTurn,
@@ -724,33 +724,27 @@ export async function handleChessRunJob(
       }
     }
     if (requiresModel && key) {
-      const response = await fetch(`${env.OPENROUTER_ORIGIN}/api/v1/models`, {
-        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]),
-      });
-      if (!response.ok) throw new Error("Model catalog unavailable");
-      const catalog = (await response.json()) as {
-        data?: Array<{
-          id: string;
-          supported_parameters?: string[];
-          pricing?: { prompt?: string; completion?: string };
-          context_length?: unknown;
-          top_provider?: unknown;
-        }>;
-      };
+      // The process-wide catalog cache the picker uses (one fetch per hour, one
+      // in flight), not a 1–2 MB fetch per run. It only keeps models with a
+      // finite, non-negative price. Only a fresh copy prices a run: the stale
+      // copy a failed refresh keeps for the picker is refused, never billed from.
+      let catalog: Awaited<ReturnType<typeof getBillingModelCatalog>>;
+      try {
+        catalog = await getBillingModelCatalog(
+          [match.config.white, match.config.black].flatMap((player) =>
+            player.protocol === "random" || player.protocol === "human" ? [] : [player.model],
+          ),
+        );
+      } catch {
+        throw new Error("Model catalog unavailable");
+      }
+      controller.signal.throwIfAborted();
       for (const side of ["w", "b"] as const) {
         const player = side === "w" ? match.config.white : match.config.black;
         if (player.protocol === "random" || player.protocol === "human") continue;
-        const item = catalog.data?.find((entry) => entry.id === player.model);
-        const inputPrice = Number(item?.pricing?.prompt);
-        const outputPrice = Number(item?.pricing?.completion);
-        if (
-          !item ||
-          !Number.isFinite(inputPrice) ||
-          !Number.isFinite(outputPrice) ||
-          inputPrice < 0 ||
-          outputPrice < 0
-        )
-          throw new Error("Model pricing unavailable");
+        const item = catalog.models.get(player.model);
+        const rate = catalog.rates.get(player.model);
+        if (!item || !rate) throw new Error("Model pricing unavailable");
         credentials[side] = {
           // In memory for this run only: never in the job, the archive, a log or an error.
           apiKey: key.apiKey,
@@ -782,10 +776,11 @@ export async function handleChessRunJob(
           },
           anthropicAuth: "bearer",
           dataCollection: "deny",
-          inputMicrosPerMillion: Math.ceil(inputPrice * 1e12),
-          outputMicrosPerMillion: Math.ceil(outputPrice * 1e12),
+          inputMicrosPerMillion: rate.inputMicrosPerMillion,
+          outputMicrosPerMillion: rate.outputMicrosPerMillion,
           // Each request may use the model's own maximum output (within its budgets).
-          ...catalogOutputLimits(item),
+          maxOutputTokens: item.maxOutputTokens,
+          contextLength: item.contextLength,
         };
       }
     }

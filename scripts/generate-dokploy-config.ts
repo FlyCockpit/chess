@@ -411,6 +411,11 @@ ${[
     : ""
 }    deploy:
       replicas: 1
+      # Fits the images' default heap caps with CHESS_RUN_CONCURRENCY=32 and up to
+      # four Stockfish processes; raise it with either (docs/deployment.md § Sizing hosted chess).
+      resources:
+        limits:
+          memory: ${role === "server" ? "2560M" : "2048M"}
       update_config:
         parallelism: 1
         order: start-first

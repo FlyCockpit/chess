@@ -127,6 +127,7 @@ vi.mock("@cockpit-chess/api/lib/provider-key", () => ({
 const { default: prisma } = await import("@cockpit-chess/db");
 const db = prisma as DeepMockProxy<typeof prismaInstance>;
 const { handleChessReconcileJob, handleChessRunJob } = await import("./chess-run");
+const { resetModelCatalogCache } = await import("@cockpit-chess/api/lib/chess-models");
 const { applyChessKeyRevocation, resetChessKeyRevocations } = await import(
   "../chess-key-revocations"
 );
@@ -204,6 +205,8 @@ function row() {
 beforeEach(() => {
   vi.clearAllMocks();
   mockReset(db);
+  // Each test serves its own catalog; the process-wide cache would keep the first.
+  resetModelCatalogCache();
   reconcileRunners.mockResolvedValue({ scanned: 0, settled: 0 });
   runner.override = null;
   vi.spyOn(console, "error").mockImplementation(() => {});
@@ -658,7 +661,20 @@ describe("durable chess worker", () => {
       );
       db.chessMatch.findUnique.mockResolvedValue(record);
       await handleChessRunJob({ data: { matchId: "match-id" } });
-      expect(seen).toMatchObject({ maxOutputTokens: 65536, contextLength: 163840 });
+      expect(seen).toMatchObject({
+        maxOutputTokens: 65536,
+        contextLength: 163840,
+        // 0.000001 and 0.000002 USD per token, exactly, in micros per million tokens.
+        inputMicrosPerMillion: 1_000_000,
+        outputMicrosPerMillion: 2_000_000,
+      });
+      // A second run in this process prices from the cached catalog: one fetch.
+      seen = undefined;
+      await handleChessRunJob({ data: { matchId: "match-id" } });
+      expect(seen).toMatchObject({ maxOutputTokens: 65536 });
+      expect(
+        fetch.mock.calls.filter(([url]) => String(url).endsWith("/api/v1/models")),
+      ).toHaveLength(1);
     } finally {
       fetch.mockRestore();
       env.CHESS_HOSTED_ENABLED = false;

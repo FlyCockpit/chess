@@ -1,4 +1,5 @@
 import { Hono, type MiddlewareHandler } from "hono";
+import { every } from "hono/combine";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@cockpit-chess/db", () => ({ default: {} }));
@@ -51,6 +52,37 @@ function fixture() {
 afterEach(() => vi.useRealTimers());
 
 describe("dedicated runner claim HTTP surface", () => {
+  it("answers begin with the pending-claim cap's 429 when the hourly budget still has room", async () => {
+    const h = fixture();
+    // The shapes createRateLimiterMiddleware has: pass through, or answer itself.
+    let pending = 0;
+    const hourly: MiddlewareHandler = async (_c, next) => {
+      await next();
+    };
+    const pendingCap: MiddlewareHandler = async (c, next) => {
+      pending += 1;
+      if (pending > 1)
+        return c.json({ error: "Too many attempts." }, 429, { "Retry-After": "600" });
+      await next();
+    };
+    const app = mountRunnerClaimRoutes(new Hono(), {
+      budgets: { ...h.budgets, begin: every(hourly, pendingCap) },
+      service: h.service,
+    });
+    const begin = () =>
+      app.request(`${path}/begin`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ proof }),
+      });
+    expect((await begin()).status).toBe(200);
+    const capped = await begin();
+    expect(capped.status).toBe(429);
+    expect(capped.headers.get("Retry-After")).toBe("600");
+    expect(capped.headers.get("Cache-Control")).toBe("no-store");
+    expect(h.service.begin).toHaveBeenCalledOnce();
+  });
+
   it("mounts three POST endpoints with independent budgets, no-store and no-referrer", async () => {
     const h = fixture();
     expect(await (await h.post("begin")).json()).toMatchObject({

@@ -132,8 +132,9 @@ export const sharedVars = {
     )
     .default("https://openrouter.ai"),
   // Capacity: matches one worker process runs at once; they mostly wait on the
-  // network. See docs/deployment.md § Sizing hosted chess
-  CHESS_RUN_CONCURRENCY: z.coerce.number().int().min(1).max(4096).default(512),
+  // network. The default fits the images' heap caps (Dockerfile.worker,
+  // Dockerfile); raise both together. See docs/deployment.md § Sizing hosted chess
+  CHESS_RUN_CONCURRENCY: z.coerce.number().int().min(1).max(4096).default(32),
   // Matches that may wait in the queue before `chess.create` answers "queue full".
   CHESS_QUEUE_MAX: z.coerce.number().int().min(1).max(100_000).default(200),
   // Hosted matches one user may start per rolling 24 hours (admins on the operator key excepted).

@@ -29,6 +29,7 @@ import { BatchHandlerPlugin, SimpleCsrfProtectionHandlerPlugin } from "@orpc/ser
 import { ZodToJsonSchemaConverter } from "@orpc/zod/zod4";
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
+import { every } from "hono/combine";
 import { cors } from "hono/cors";
 import { ACCOUNT_EXPORT_PATH, mountAccountExportRoutes } from "./account-export-routes.js";
 import { apiReferenceAdminGate } from "./api-reference-admin-gate.js";
@@ -67,6 +68,7 @@ import {
   rpcLimiter,
   runnerClaimBeginLimiter,
   runnerClaimExchangeLimiter,
+  runnerClaimPendingIpLimiter,
   runnerClaimPollLimiter,
   runnerWsConnectIpLimiter,
   runnerWsConnectMachineLimiter,
@@ -175,10 +177,16 @@ mountSetupRoutes(app, { setupKey: env.SETUP_KEY, passwordSignInEnabled: !FORCE_S
 // Dedicated proof endpoints enforce their smaller stream and deadline bounds first.
 mountRunnerClaimRoutes(app, {
   budgets: {
-    begin: createRateLimiterMiddleware(runnerClaimBeginLimiter, {
-      failClosed: true,
-      resolveKey: resolveClientIp,
-    }),
+    begin: every(
+      createRateLimiterMiddleware(runnerClaimBeginLimiter, {
+        failClosed: true,
+        resolveKey: resolveClientIp,
+      }),
+      createRateLimiterMiddleware(runnerClaimPendingIpLimiter, {
+        failClosed: true,
+        resolveKey: resolveClientIp,
+      }),
+    ),
     poll: createRateLimiterMiddleware(runnerClaimPollLimiter, {
       failClosed: true,
       resolveKey: resolveClientIp,

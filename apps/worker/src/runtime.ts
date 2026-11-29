@@ -1,3 +1,4 @@
+import { verifyAccountDeletionRegisterAtStartup } from "@cockpit-chess/api/lib/account-deletion-cleanup";
 import type {
   CheckBackupFreshnessJobData,
   ChessReconcileJobData,
@@ -151,6 +152,8 @@ export async function startWorkerRuntime(options: {
       }
     }
     requireRunning();
+    // Full register chain check once per process; it never blocks startup.
+    void verifyAccountDeletionRegisterAtStartup();
 
     // Hosted matches mostly wait on the network, so many run at once; their engine
     // work shares one bounded Stockfish pool (chess-capacity.ts).

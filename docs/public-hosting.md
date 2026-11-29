@@ -382,7 +382,7 @@ Never treat parsing as proof of firewall, capacity, storage or mail behavior.
    the owner publishes npm or declares launch. No publishing step is delegated
    to an agent by this document.
 
-The fixture retains **512 hosted slots per worker process**, queue maximum 200,
+The fixture retains **32 hosted slots per worker process**, queue maximum 200,
 20 own-key starts per rolling day, one active own-key match, and the existing
 12 creates/hour procedure budget. It explicitly sets the engine pool to **2**
 (single-thread bounded engine children), not 512 engine processes. One worker
@@ -391,7 +391,11 @@ CPU/RAM/DB pool/queue latency with representative engine-node/time budgets while
 still restricted. If that machine cannot meet limits, choose and record a lower
 **deployment** concurrency before enabling hosted flags. Do not lower a shared
 rate budget to conceal capacity or multiply worker replicas without measuring
-the aggregate. The server and worker each have a 10-connection DB pool.
+the aggregate. The server has a 10-connection DB pool and the worker 34 (slots
++ 2, because each model request holds a connection until its response headers
+arrive). Memory limits are 1536M (server, external worker mode) and 2048M
+(worker: 768 MB default heap, Node and two engines). Raise slots, heap, limit and
+pool together ([sizing](./deployment.md#sizing-hosted-chess)).
 
 ### Edge, cache, static source and runner settings
 
