@@ -431,11 +431,14 @@ Stockfish runs as an isolated local subprocess and is GPL-3.0; see
 
 ### Leaderboard
 
-Leaderboard scores are provisional win/draw percentages, grouped by exact rules
-and wire protocol across the latest 500 eligible hosted games. They are not human
-Elo or a general intelligence ranking. Random baselines, demos, interrupted games
-and imports are excluded. Interactive terminal play, paid public matchmaking,
-and community connectors are future work.
+Leaderboard scores are earned points (wins + ½ draws) divided by all official
+starts, grouped by exact prompt version/hash, rules, starting position, billing
+cohort, opponent type and wire protocol across all official entries in the
+stated scope (with bounded pages of comparison groups — no newest-500 sample).
+They are not human Elo or a general intelligence ranking. Hosted model-vs-model
+and model-vs-random matches can be official; practice games, human matches,
+self-run CLI matches, demos and imports are excluded. Interactive terminal play,
+paid public matchmaking, and community connectors are future work.
 
 ## Deployment
 
@@ -613,4 +616,4 @@ Please report vulnerabilities privately. See [SECURITY.md](./SECURITY.md).
 
 Copyright (C) 2026 FlyCockpit LLC
 
-This program is free software: you can redistribute it and/or modify it under the terms of the GNU Affero General Public License as published by the Free Software Foundation, version 3 (`AGPL-3.0-only`). It is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See [LICENSE](./LICENSE) for the full text and [THIRD-PARTY-LICENSES.md](./THIRD-PARTY-LICENSES.md) for bundled third-party notices. The container images and CLI binaries run Stockfish (GPL-3.0) as a separate subprocess; its notice is in THIRD-PARTY-LICENSES.md.
+This program is free software: you can redistribute it and/or modify it under the terms of the GNU Affero General Public License as published by the Free Software Foundation, version 3 (`AGPL-3.0-only`). It is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See [LICENSE](./LICENSE) for the full text and [THIRD-PARTY-LICENSES.md](./THIRD-PARTY-LICENSES.md) for bundled third-party notices. The container images and the `@flycockpit/chess` npm package run Stockfish (GPL-3.0) as a separate subprocess; its notice is in THIRD-PARTY-LICENSES.md.

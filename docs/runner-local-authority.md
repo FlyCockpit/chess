@@ -212,12 +212,14 @@ new calls when full; it never drops old reservations to make room.
 Spend, game journals and operating limits share the same immutable-generation lock
 implementation. Each owner record contains a version, random generation token, PID,
 native creation identity, machine identity, boot identity and process namespace.
-The current owner format is version 2; unsupported prior formats fail closed.
+The current owner format is version 3; unsupported prior formats fail closed.
 There is no PID-only compatibility and no age/TTL rule. A live exact owner remains
 exclusive, regardless of how long it has held the lock. Unknown permissions, invalid
 records, a different machine/namespace, missing identity tools or unsupported storage
-fail closed. A changed boot UUID on the same machine, a missing PID within the same
-boot/namespace, or a different native creation identity proves the old owner is gone.
+fail closed. On Linux and macOS, a changed boot UUID on the same machine, a missing
+PID within the same boot/namespace, or a different native creation identity proves
+the old owner is gone; on Windows, reclamation and candidate cleanup always require
+native PID/creation-time evidence (a boot-UUID mismatch alone never proves owner death).
 
 A candidate is written privately and file-synced before an atomic same-filesystem
 hard link publishes it into a fixed ownership slot. Every generation has exactly one

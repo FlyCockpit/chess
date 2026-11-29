@@ -150,7 +150,7 @@ POSSIBILITY OF SUCH DAMAGE.
 
 ## TanStack AI Anthropic adapter — MIT
 
-The server/local inference runtime uses `@tanstack/ai-anthropic` 1.0.0 and the
+The server/local inference runtime uses `@tanstack/ai-anthropic` 1.1.1 and the
 Anthropic SDK it depends on. Upstream: https://github.com/TanStack/ai. Package
 license and copyright notices ship with the installed dependencies.
 

@@ -461,7 +461,7 @@ describe.skipIf(process.platform !== "linux")(
         const root = await directory();
         await writeFile(
           join(root, "test.lock"),
-          JSON.stringify({ ...previous, version: 2, token: randomUUID() }),
+          JSON.stringify({ ...previous, version: 3, token: randomUUID() }),
           { mode: 0o600 },
         );
         const lock = await RunnerLock.acquire(join(root, "test.lock"));

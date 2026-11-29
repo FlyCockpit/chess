@@ -1,13 +1,14 @@
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, fsyncSync, linkSync, openSync } from "node:fs";
 import { link, lstat, open, opendir, readFile, readlink, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
-import { promisify } from "node:util";
+import { basename, dirname, join, win32 } from "node:path";
 import { z } from "zod";
 
-const run = promisify(execFile);
+const WINDOWS_COMMAND_TIMEOUT_MS = 30_000;
+const POSIX_COMMAND_TIMEOUT_MS = 10_000;
+const MAX_COMMAND_OUTPUT_BYTES = 16_384;
 const identityFields = z.strictObject({
   platform: z.enum(["linux", "darwin", "win32"]),
   pid: z.number().int().positive().max(0x7fffffff),
@@ -41,7 +42,7 @@ function validIdentity(value: z.infer<typeof identityFields>): boolean {
 const identitySchema = identityFields.refine(validIdentity);
 export type ProcessIdentity = z.infer<typeof identitySchema>;
 const ownerSchema = identityFields
-  .extend({ version: z.literal(2), token: z.uuid() })
+  .extend({ version: z.literal(3), token: z.uuid() })
   .strict()
   .refine(validIdentity);
 const MAX_GENERATIONS = 65_536;
@@ -51,26 +52,158 @@ export class RunnerLockError extends Error {
   }
 }
 
-async function command(file: string, args: string[]): Promise<string> {
-  // Native identity helpers never inherit provider keys or runner credentials.
+export function windowsIdentityEnv(
+  sourceEnv: NodeJS.ProcessEnv = process.env,
+  tempDir = tmpdir(),
+): Record<string, string> {
+  // Native identity helpers never inherit provider keys, runner credentials or NODE_OPTIONS.
   const systemRoot =
-    process.platform === "win32" ? (process.env.SystemRoot ?? "C:\\Windows") : undefined;
-  const env = systemRoot
-    ? {
-        SystemRoot: systemRoot,
-        WINDIR: systemRoot,
-        TEMP: tmpdir(),
-        TMP: tmpdir(),
-        PATH: join(systemRoot, "System32"),
-      }
-    : { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", LC_ALL: "C", TZ: "UTC" };
-  const { stdout } = await run(file, args, {
-    timeout: 10_000,
-    maxBuffer: 16_384,
-    windowsHide: true,
-    env,
+    sourceEnv.SystemRoot || sourceEnv.SYSTEMROOT || sourceEnv.WINDIR || "C:\\Windows";
+  const systemDrive = /^[A-Za-z]:/.exec(systemRoot)?.[0] ?? "C:";
+  const system32 = win32.join(systemRoot, "System32");
+  const powershellDir = win32.join(system32, "WindowsPowerShell", "v1.0");
+  return {
+    SystemRoot: systemRoot,
+    SystemDrive: systemDrive,
+    WINDIR: systemRoot,
+    ComSpec: win32.join(system32, "cmd.exe"),
+    PATHEXT: ".COM;.EXE;.BAT;.CMD",
+    PSModulePath: win32.join(powershellDir, "Modules"),
+    TEMP: tempDir,
+    TMP: tempDir,
+    PATH: `${system32};${systemRoot};${powershellDir}`,
+  };
+}
+
+/**
+ * Derive a deterministic RFC 4122 v5-shaped boot UUID from the unbiased Windows
+ * kernel boot timestamp (KeBootTime - KeBootTimeBias). Because the kernel shifts
+ * both fields identically on wall-clock/NTP steps and excludes sleep duration,
+ * their difference stays constant for one boot and changes across reboots.
+ */
+export function deriveWindowsBootId(
+  machine: string,
+  bootTime: bigint,
+  bootTimeBias: bigint,
+): string {
+  const normalizedMachine = machine.toLowerCase();
+  if (!realId(normalizedMachine)) throw new RunnerLockError("STORAGE");
+  const unbiasedBootTime = bootTime - bootTimeBias;
+  if (unbiasedBootTime <= 0n || unbiasedBootTime > 0x7fffffffffffffffn)
+    throw new RunnerLockError("STORAGE");
+  const digest = createHash("sha256")
+    .update("cockpit-chess:win32-boot:v1\0")
+    .update(JSON.stringify([normalizedMachine, unbiasedBootTime.toString()]))
+    .digest();
+  digest[6] = ((digest[6] ?? 0) & 0x0f) | 0x50;
+  digest[8] = ((digest[8] ?? 0) & 0x3f) | 0x80;
+  const hex = digest.subarray(0, 16).toString("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
+export function parseWindowsIdentityOutput(
+  pid: number,
+  output: string,
+): ProcessIdentity | undefined {
+  if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0x7fffffff)
+    throw new RunnerLockError("STORAGE");
+  const trimmed = output.trim();
+  if (trimmed === "null") return undefined;
+  const parts = trimmed.split("|");
+  if (parts.length !== 4) throw new RunnerLockError("STORAGE");
+  const [birth, bootTimeStr, bootTimeBiasStr, machineRaw] = parts;
+  if (
+    !birth ||
+    !/^[1-9][0-9]*$/.test(birth) ||
+    !bootTimeStr ||
+    !/^[1-9][0-9]*$/.test(bootTimeStr) ||
+    !bootTimeBiasStr ||
+    !/^-?[0-9]+$/.test(bootTimeBiasStr) ||
+    !machineRaw
+  )
+    throw new RunnerLockError("STORAGE");
+  const machine = machineRaw.toLowerCase();
+  if (!realId(machine)) throw new RunnerLockError("STORAGE");
+  const boot = deriveWindowsBootId(machine, BigInt(bootTimeStr), BigInt(bootTimeBiasStr));
+  return identitySchema.parse({
+    pid,
+    birth,
+    boot,
+    machine,
+    scope: "system",
+    platform: "win32",
   });
-  return stdout.trim();
+}
+
+export async function runIdentityCommand(
+  file: string,
+  args: string[],
+  options: {
+    env?: Record<string, string>;
+    timeoutMs?: number;
+    maxOutputBytes?: number;
+  } = {},
+): Promise<string> {
+  // Native identity helpers never inherit provider keys or runner credentials.
+  const isWin32 = process.platform === "win32";
+  const env =
+    options.env ??
+    (isWin32
+      ? windowsIdentityEnv()
+      : { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", LC_ALL: "C", TZ: "UTC" });
+  const timeoutMs =
+    options.timeoutMs ?? (isWin32 ? WINDOWS_COMMAND_TIMEOUT_MS : POSIX_COMMAND_TIMEOUT_MS);
+  const maxOutputBytes = options.maxOutputBytes ?? MAX_COMMAND_OUTPUT_BYTES;
+  return new Promise<string>((resolve, reject) => {
+    const child = spawn(file, args, {
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+      env,
+    });
+    const stdoutChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let settled = false;
+    const finish = (err?: Error, value?: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(value ?? "");
+    };
+    const timer = setTimeout(() => {
+      child.kill();
+      finish(new Error("identity helper timed out"));
+    }, timeoutMs);
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdoutBytes += chunk.byteLength;
+      if (stdoutBytes > maxOutputBytes) {
+        child.kill();
+        finish(new Error("identity helper output exceeded bound"));
+        return;
+      }
+      stdoutChunks.push(chunk);
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderrBytes += chunk.byteLength;
+      if (stderrBytes > maxOutputBytes) {
+        child.kill();
+        finish(new Error("identity helper stderr exceeded bound"));
+      }
+    });
+    child.once("error", (error) => finish(error));
+    child.once("close", (code, signal) => {
+      if (code === 0 && signal === null) {
+        finish(undefined, Buffer.concat(stdoutChunks).toString("utf8").trim());
+      } else {
+        finish(new Error(`identity helper failed (${code ?? signal ?? "unknown"})`));
+      }
+    });
+  });
+}
+
+function command(file: string, args: string[]): Promise<string> {
+  return runIdentityCommand(file, args);
 }
 
 /** Exact native creation identity. Missing tools/permissions/ambiguous results fail closed. */
@@ -158,46 +291,61 @@ export async function processIdentity(pid: number): Promise<ProcessIdentity | un
     return identity;
   }
   if (process.platform === "win32") {
-    // Exact FILETIME and boot GUID, not a clock-derived LastBootUpTime estimate.
-    // The only interpolation is an already bounded numeric PID; no shell is used.
+    // Pure in-memory Reflection.Emit P/Invoke avoids Add-Type/csc.exe temp DLL
+    // compilation and Defender stalls. Host identity (MachineGuid + kernel
+    // SystemTimeOfDayInformation BootTime/BootTimeBias) is verified BEFORE
+    // checking pid so host failures always fail closed. The only interpolation
+    // is an already bounded numeric PID; no shell is used.
     const script = `$ErrorActionPreference='Stop'
-Add-Type -TypeDefinition @'
-using System;
-using System.ComponentModel;
-using System.Runtime.InteropServices;
-public static class CockpitIdentity {
-  [DllImport("kernel32.dll", SetLastError=true)] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
-  [DllImport("kernel32.dll", SetLastError=true)] static extern bool GetProcessTimes(IntPtr process, out long birth, out long exit, out long kernel, out long user);
-  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
-  [DllImport("kernel32.dll", SetLastError=true)] static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
-  [DllImport("ntdll.dll")] static extern int NtQuerySystemInformation(int kind, IntPtr data, uint size, out uint returned);
-  public static string Birth(int pid) {
-    IntPtr h = OpenProcess(0x101000, false, pid);
-    if (h == IntPtr.Zero) { int e=Marshal.GetLastWin32Error(); if (e==87) return null; throw new Win32Exception(e); }
-    try { uint state=WaitForSingleObject(h,0); if (state==0) return null; if (state!=258) throw new Win32Exception(Marshal.GetLastWin32Error()); long b,e,k,u; if (!GetProcessTimes(h,out b,out e,out k,out u)) throw new Win32Exception(Marshal.GetLastWin32Error()); return b.ToString(System.Globalization.CultureInfo.InvariantCulture); }
-    finally { CloseHandle(h); }
-  }
-  public static string Boot() {
-    IntPtr p=Marshal.AllocHGlobal(32);
-    try { uint n; if (NtQuerySystemInformation(90,p,32,out n)!=0 || n<16) throw new InvalidOperationException(); return ((Guid)Marshal.PtrToStructure(p,typeof(Guid))).ToString(); }
-    finally { Marshal.FreeHGlobal(p); }
-  }
+$m=[Microsoft.Win32.Registry]::GetValue('HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Cryptography','MachineGuid',$null)
+if($m -isnot [string] -or -not $m){throw 'NoMachineGuid'}
+$asm=[AppDomain]::CurrentDomain.DefineDynamicAssembly((New-Object Reflection.AssemblyName 'CpId'),[Reflection.Emit.AssemblyBuilderAccess]::Run)
+$tb=$asm.DefineDynamicModule('CpId').DefineType('N','Public,Abstract,Sealed')
+$ma=[Reflection.MethodAttributes]'Public,Static,PinvokeImpl,HideBySig'
+$ctor=[Runtime.InteropServices.DllImportAttribute].GetConstructor(@([string]))
+$sle=[Runtime.InteropServices.DllImportAttribute].GetField('SetLastError')
+function D($n,$l,$r,$p,$s){$mth=$tb.DefineMethod($n,$ma,$r,$p);$mth.SetCustomAttribute((New-Object Reflection.Emit.CustomAttributeBuilder($ctor,@($l),@($sle),@($s))))}
+D OpenProcess kernel32.dll ([IntPtr]) @([uint32],[bool],[int]) $true
+D CloseHandle kernel32.dll ([bool]) @([IntPtr]) $false
+D WaitForSingleObject kernel32.dll ([uint32]) @([IntPtr],[uint32]) $true
+D GetProcessTimes kernel32.dll ([bool]) @([IntPtr],[long].MakeByRefType(),[long].MakeByRefType(),[long].MakeByRefType(),[long].MakeByRefType()) $true
+D NtQuerySystemInformation ntdll.dll ([int]) @([int],[IntPtr],[uint32],[uint32].MakeByRefType()) $false
+$t=$tb.CreateType()
+$buf=[Runtime.InteropServices.Marshal]::AllocHGlobal(64)
+try{
+  [uint32]$n=0
+  if($t::NtQuerySystemInformation(3,$buf,[uint32]48,[ref]$n) -ne 0 -or $n -lt 48){throw 'BootQueryFailed'}
+  $bt=[Runtime.InteropServices.Marshal]::ReadInt64($buf,0)
+  $btb=[Runtime.InteropServices.Marshal]::ReadInt64($buf,32)
+}finally{[Runtime.InteropServices.Marshal]::FreeHGlobal($buf)}
+if(($bt - $btb) -le 0){throw 'InvalidBootTime'}
+$h=$t::OpenProcess([uint32]0x101000,$false,${pid})
+if($h -eq [IntPtr]::Zero){
+  $e=[Runtime.InteropServices.Marshal]::GetLastWin32Error()
+  if($e -eq 87){'null';exit}
+  throw "OpenProcess:$e"
 }
-'@
-$b=[CockpitIdentity]::Birth(${pid}); if ($null -eq $b) { 'null'; exit }
-$m=(Get-ItemProperty -LiteralPath 'HKLM:\\SOFTWARE\\Microsoft\\Cryptography' -Name MachineGuid).MachineGuid
-@{pid=${pid};birth=$b;boot=[CockpitIdentity]::Boot();machine=$m.ToLowerInvariant();scope='system';platform='win32'} | ConvertTo-Json -Compress`;
-    const powershell = join(
-      process.env.SystemRoot ?? "C:\\Windows",
-      "System32",
-      "WindowsPowerShell",
-      "v1.0",
-      "powershell.exe",
-    );
-    const value: unknown = JSON.parse(
-      await command(powershell, ["-NoProfile", "-NonInteractive", "-Command", script]),
-    );
-    return value === null ? undefined : identitySchema.parse(value);
+try{
+  $st=$t::WaitForSingleObject($h,[uint32]0)
+  if($st -eq 0){'null';exit}
+  if($st -ne 258){throw "Wait:$st"}
+  [long]$b=0;[long]$ex=0;[long]$k=0;[long]$u=0
+  if(-not $t::GetProcessTimes($h,[ref]$b,[ref]$ex,[ref]$k,[ref]$u)){throw 'TimesFailed'}
+}finally{[void]$t::CloseHandle($h)}
+$ic=[Globalization.CultureInfo]::InvariantCulture
+"$($b.ToString($ic))|$($bt.ToString($ic))|$($btb.ToString($ic))|$($m.ToLowerInvariant())"`;
+    const systemRoot =
+      process.env.SystemRoot || process.env.SYSTEMROOT || process.env.WINDIR || "C:\\Windows";
+    const powershell = join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    const output = await command(powershell, [
+      "-NoProfile",
+      "-NonInteractive",
+      "-InputFormat",
+      "None",
+      "-Command",
+      script,
+    ]);
+    return parseWindowsIdentityOutput(pid, output);
   }
   throw new RunnerLockError("STORAGE");
 }
@@ -210,12 +358,15 @@ export async function ownerIsDead(
   if (!validIdentity(owner) || !validIdentity(current)) throw new RunnerLockError("STORAGE");
   if (owner.platform !== current.platform || owner.machine !== current.machine)
     throw new RunnerLockError("STORAGE");
-  if (owner.boot !== current.boot) {
+  if (owner.scope !== current.scope) throw new RunnerLockError("STORAGE");
+  // On Windows, never shortcut reclamation on a boot-ID mismatch alone: always
+  // require native PID + 100ns FILETIME creation-time evidence so an older CLI's
+  // boot-ID format or any kernel BootTime/BootTimeBias change cannot reclaim a live owner.
+  if (owner.platform !== "win32" && owner.boot !== current.boot) {
     if (owner.machine.startsWith("boot:") || current.machine.startsWith("boot:"))
       throw new RunnerLockError("STORAGE");
     return true;
   }
-  if (owner.scope !== current.scope) throw new RunnerLockError("STORAGE");
   const observed = await probe(owner.pid);
   if (!observed) return true;
   if (
@@ -223,7 +374,7 @@ export async function ownerIsDead(
     observed.pid !== owner.pid ||
     observed.platform !== current.platform ||
     observed.machine !== current.machine ||
-    observed.boot !== current.boot ||
+    (owner.platform !== "win32" && observed.boot !== current.boot) ||
     observed.scope !== current.scope
   )
     throw new RunnerLockError("STORAGE");
@@ -296,7 +447,7 @@ async function collectCandidates(root: string, current: ProcessIdentity): Promis
     if (++scanned > 200_000) throw new RunnerLockError("STORAGE");
     if (!entry.name.startsWith(prefix)) continue;
     const match =
-      /^(\d{1,10})-([A-Za-z0-9_-]{43})-([a-f0-9]{32})-([A-Za-z0-9_-]{22})-([A-Za-z0-9_-]{43})-([a-f0-9]{32})\.tmp$/.exec(
+      /^v3-(\d{1,10})-([A-Za-z0-9_-]{43})-([a-f0-9]{32})-([A-Za-z0-9_-]{22})-([A-Za-z0-9_-]{43})-([a-f0-9]{32})\.tmp$/.exec(
         entry.name.slice(prefix.length),
       );
     if (
@@ -310,13 +461,21 @@ async function collectCandidates(root: string, current: ProcessIdentity): Promis
     if (!realId(encodedBoot)) throw new RunnerLockError("STORAGE");
     let dead = false;
     if (match[2] === machineHash(current)) {
-      if (encodedBoot !== current.boot && !current.machine.startsWith("boot:")) dead = true;
-      else if (encodedBoot === current.boot && match[4] === namespaceHash(current)) {
+      if (
+        current.platform !== "win32" &&
+        encodedBoot !== current.boot &&
+        !current.machine.startsWith("boot:")
+      )
+        dead = true;
+      else if (
+        (current.platform === "win32" || encodedBoot === current.boot) &&
+        match[4] === namespaceHash(current)
+      ) {
         const observed = await processIdentity(Number(match[1]));
         dead =
           !observed ||
           (machineHash(observed) === machineHash(current) &&
-            observed.boot === current.boot &&
+            (current.platform === "win32" || observed.boot === current.boot) &&
             namespaceHash(observed) === namespaceHash(current) &&
             nameHash(observed.birth) !== match[5]);
       }
@@ -369,10 +528,10 @@ export class RunnerLock {
       const current = await processIdentity(process.pid);
       if (!current) throw new RunnerLockError("STORAGE");
       await collectCandidates(root, current);
-      const owner = { ...current, version: 2 as const, token: randomUUID() };
+      const owner = { ...current, version: 3 as const, token: randomUUID() };
       temporary = join(
         dirname(root),
-        `cp-candidate-${nameHash(basename(root)).slice(0, 32)}-${current.pid}-${machineHash(current)}-${current.boot.replaceAll("-", "")}-${namespaceHash(current)}-${nameHash(current.birth)}-${owner.token.replaceAll("-", "")}.tmp`,
+        `cp-candidate-${nameHash(basename(root)).slice(0, 32)}-v3-${current.pid}-${machineHash(current)}-${current.boot.replaceAll("-", "")}-${namespaceHash(current)}-${nameHash(current.birth)}-${owner.token.replaceAll("-", "")}.tmp`,
       );
       if (Buffer.byteLength(basename(temporary)) > 255) throw new RunnerLockError("STORAGE");
       const h = await open(temporary, "wx", 0o600);

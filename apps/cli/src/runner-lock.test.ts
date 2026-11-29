@@ -1,8 +1,9 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { lstat, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -37,7 +38,15 @@ vi.mock("node:fs/promises", async (original) => {
   };
 });
 
-import { ownerIsDead, processIdentity, RunnerLock } from "./runner-lock";
+import {
+  deriveWindowsBootId,
+  ownerIsDead,
+  parseWindowsIdentityOutput,
+  processIdentity,
+  RunnerLock,
+  runIdentityCommand,
+  windowsIdentityEnv,
+} from "./runner-lock";
 import { openRunnerSpend, spendingAuthorityId } from "./runner-spend";
 
 const roots: string[] = [];
@@ -257,4 +266,253 @@ describe.skipIf(process.platform !== "linux")("native Linux identity failure bou
     await successor.check();
     await successor.release();
   });
+});
+
+describe("Windows identity contract (cross-platform)", () => {
+  const machine = "cea5f957-3d47-4859-bc4a-1f0c5195ded3";
+
+  it("strips credentials and preloads from Windows helper env while keeping system paths", () => {
+    const env = windowsIdentityEnv(
+      {
+        SystemRoot: "C:\\Windows",
+        OPENROUTER_API_KEY: "sk-or-v1-secret",
+        OPENAI_API_KEY: "sk-secret",
+        NODE_OPTIONS: "--import=evil.mjs",
+        USERPROFILE: "C:\\Users\\alice",
+        PATH: "C:\\Users\\alice\\bin;C:\\Windows\\System32",
+      },
+      "C:\\Temp\\probe",
+    );
+    expect(env).toEqual({
+      SystemRoot: "C:\\Windows",
+      SystemDrive: "C:",
+      WINDIR: "C:\\Windows",
+      ComSpec: "C:\\Windows\\System32\\cmd.exe",
+      PATHEXT: ".COM;.EXE;.BAT;.CMD",
+      PSModulePath: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\Modules",
+      TEMP: "C:\\Temp\\probe",
+      TMP: "C:\\Temp\\probe",
+      PATH: "C:\\Windows\\System32;C:\\Windows;C:\\Windows\\System32\\WindowsPowerShell\\v1.0",
+    });
+    expect("OPENROUTER_API_KEY" in env).toBe(false);
+    expect("NODE_OPTIONS" in env).toBe(false);
+    expect("USERPROFILE" in env).toBe(false);
+  });
+
+  it("derives a deterministic boot UUID from unbiased boot time arithmetic and changes it across reboots", () => {
+    const bootA = deriveWindowsBootId(machine, 134390667587640841n, -97359159n);
+    const bootSameUnbiased = deriveWindowsBootId(
+      machine,
+      134390667587640841n + 600_000_000n,
+      -97359159n + 600_000_000n,
+    );
+    const bootAfterReboot = deriveWindowsBootId(machine, 134400000000000000n, 0n);
+    expect(bootA).toMatch(/^[a-f0-9]{8}-[a-f0-9]{4}-5[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
+    expect(bootSameUnbiased).toBe(bootA);
+    expect(bootAfterReboot).not.toBe(bootA);
+  });
+
+  it("parses valid Windows helper output, null absence, and fails closed on malformed, polluted or sentinel data", async () => {
+    expect(parseWindowsIdentityOutput(1234, "null\r\n")).toBeUndefined();
+    const parsed = parseWindowsIdentityOutput(
+      1234,
+      `134404545325242571|134390667587640841|-97359159|${machine.toUpperCase()}\r\n`,
+    );
+    expect(parsed).toEqual({
+      platform: "win32",
+      pid: 1234,
+      birth: "134404545325242571",
+      boot: deriveWindowsBootId(machine, 134390667587640841n, -97359159n),
+      machine,
+      scope: "system",
+    });
+    if (!parsed) throw new Error("missing parsed Windows identity");
+    expect(await ownerIsDead(parsed, parsed, async () => ({ ...parsed }))).toBe(false);
+    expect(
+      await ownerIsDead(parsed, parsed, async () => ({ ...parsed, birth: "134404545325242572" })),
+    ).toBe(true);
+    expect(await ownerIsDead(parsed, parsed, async () => undefined)).toBe(true);
+
+    // Legacy Windows record (older boot GUID format) must NEVER be reclaimed while
+    // native PID + creation-time evidence still matches a live process, and must
+    // fail closed if probing throws.
+    const legacyOwner = { ...parsed, boot: "fb62bbb1-1554-11ed-9e34-8e709fed757d" };
+    expect(await ownerIsDead(legacyOwner, parsed, async () => ({ ...parsed }))).toBe(false);
+    expect(
+      await ownerIsDead(legacyOwner, parsed, async () => ({
+        ...parsed,
+        birth: "134404545325242572",
+      })),
+    ).toBe(true);
+    expect(await ownerIsDead(legacyOwner, parsed, async () => undefined)).toBe(true);
+    await expect(
+      ownerIsDead(legacyOwner, parsed, async () => {
+        throw new Error("access denied");
+      }),
+    ).rejects.toThrow("access denied");
+
+    for (const bad of [
+      "",
+      "garbage",
+      `WARNING: extra output\n134404545325242571|134390667587640841|0|${machine}`,
+      `0|134390667587640841|0|${machine}`,
+      `134404545325242571|0|0|${machine}`,
+      `134404545325242571|100|100|${machine}`,
+      `134404545325242571|100|200|${machine}`,
+      "134404545325242571|134390667587640841|0|00000000-0000-0000-0000-000000000000",
+      "134404545325242571|134390667587640841|0|ffffffff-ffff-ffff-ffff-ffffffffffff",
+      `134404545325242571|134390667587640841|0|${machine}|extra`,
+    ]) {
+      expect(() => parseWindowsIdentityOutput(1234, bad)).toThrow("RUNNER_LOCK_STORAGE");
+    }
+  });
+
+  it("fails closed when the identity helper exits non-zero, times out, or exceeds output bounds", async () => {
+    await expect(
+      runIdentityCommand(process.execPath, ["-e", "process.exit(2)"], {
+        env: process.env as Record<string, string>,
+        timeoutMs: 5_000,
+      }),
+    ).rejects.toThrow("identity helper failed");
+    await expect(
+      runIdentityCommand(process.execPath, ["-e", "setTimeout(() => {}, 5000)"], {
+        env: process.env as Record<string, string>,
+        timeoutMs: 150,
+      }),
+    ).rejects.toThrow("timed out");
+    await expect(
+      runIdentityCommand(process.execPath, ["-e", "process.stdout.write('x'.repeat(256))"], {
+        env: process.env as Record<string, string>,
+        timeoutMs: 5_000,
+        maxOutputBytes: 64,
+      }),
+    ).rejects.toThrow("output exceeded bound");
+    await expect(
+      runIdentityCommand(process.execPath, ["-e", "process.stderr.write('e'.repeat(256))"], {
+        env: process.env as Record<string, string>,
+        timeoutMs: 5_000,
+        maxOutputBytes: 64,
+      }),
+    ).rejects.toThrow("stderr exceeded bound");
+  });
+  it("rejects v2/v3 cross-version lock records and candidate names in both directions", async () => {
+    const root = await mkdtemp(join(tmpdir(), "cp-lock-compat-"));
+    roots.push(root);
+    const lockPath = join(root, "owner.lock");
+    const lock = await RunnerLock.acquire(lockPath);
+    try {
+      const published = JSON.parse(await readFile(lockPath, "utf8")) as Record<string, unknown>;
+      // Older v2 readers enforce `version: z.literal(2)`, so they fail closed on v3 locks.
+      expect(published.version).toBe(3);
+    } finally {
+      await lock.release();
+    }
+
+    // New v3 reader fails closed on an older v2 owner record instead of reclaiming it.
+    const current = await processIdentity(process.pid);
+    if (!current) throw new Error("missing current identity");
+    const v2LockPath = join(root, "v2.lock");
+    await writeFile(
+      v2LockPath,
+      JSON.stringify({
+        ...current,
+        version: 2,
+        token: "11111111-2222-4333-8444-555555555555",
+      }),
+      { mode: 0o600 },
+    );
+    await expect(RunnerLock.acquire(v2LockPath)).rejects.toThrow("STORAGE");
+
+    // Verify candidate alias mutual incompatibility:
+    // v3 candidate uses `cp-candidate-<hash>-v3-...` which matches v2's prefix check
+    // but fails v2's `^(\d{1,10})-...` regex (causing v2 to throw STORAGE instead of unlinking);
+    // and a v2 candidate name causes v3's collectCandidates to throw STORAGE without unlinking.
+    const candRoot = await mkdtemp(join(tmpdir(), "cp-lock-cand-compat-"));
+    roots.push(candRoot);
+    const candLockPath = join(candRoot, "owner.lock");
+    let v3CandidateName = "";
+    const first = await RunnerLock.acquire(candLockPath, {
+      opened: async () => {
+        const names = (await readdir(candRoot)).filter((n) => n.startsWith("cp-candidate-"));
+        v3CandidateName = names[0] ?? "";
+      },
+    });
+    await first.release();
+    expect(v3CandidateName).toMatch(/^cp-candidate-[A-Za-z0-9_-]{32}-v3-\d+-/);
+    const v2Prefix = v3CandidateName.slice(0, "cp-candidate-".length + 32 + 1);
+    const v2Suffix = v3CandidateName.slice(v2Prefix.length);
+    expect(/^\d{1,10}-/.test(v2Suffix)).toBe(false);
+
+    const legacyCandidate = `${v2Prefix}${v2Suffix.slice(3)}`;
+    await writeFile(join(candRoot, legacyCandidate), "", { mode: 0o600 });
+    await expect(RunnerLock.acquire(candLockPath)).rejects.toThrow("STORAGE");
+    expect((await lstat(join(candRoot, legacyCandidate))).isFile()).toBe(true);
+  }, 90_000);
+});
+
+describe.skipIf(process.platform !== "win32")("native Windows identity and RunnerLock", () => {
+  it("probes live self, dead child, nonexistent PID, and fails closed on access-denied PID 4", async () => {
+    const selfA = await processIdentity(process.pid);
+    const selfB = await processIdentity(process.pid);
+    expect(selfA).toBeDefined();
+    expect(selfA).toEqual(selfB);
+    expect(selfA?.platform).toBe("win32");
+    expect(selfA?.scope).toBe("system");
+
+    const child = spawn(process.execPath, ["-e", "process.exit(0)"], {
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    const deadPid = child.pid;
+    if (!deadPid) throw new Error("missing child pid");
+    await new Promise<void>((resolve) => child.once("close", () => resolve()));
+    expect(await processIdentity(deadPid)).toBeUndefined();
+    expect(await processIdentity(0x7ffffff0)).toBeUndefined();
+    // PID 4 (Windows System) returns ERROR_ACCESS_DENIED; must fail closed, never report dead.
+    await expect(processIdentity(4)).rejects.toThrow();
+  }, 90_000);
+
+  it("acquires, fences contention, preserves live locks across boot-ID mismatch, releases, and reclaims a crashed Windows holder", async () => {
+    const root = await mkdtemp(join(tmpdir(), "cp-winlock-"));
+    roots.push(root);
+    const lockPath = join(root, "owner.lock");
+    const lock = await RunnerLock.acquire(lockPath);
+    await expect(RunnerLock.acquire(lockPath)).rejects.toThrow("LOCKED");
+    await lock.check();
+    await lock.release();
+
+    // A v3 Windows lock record with a different boot GUID for this still-live
+    // process must stay LOCKED (never reclaimed on boot-ID mismatch alone).
+    const current = await processIdentity(process.pid);
+    if (!current) throw new Error("missing current identity");
+    const otherBootLockPath = join(root, "other-boot.lock");
+    await writeFile(
+      otherBootLockPath,
+      JSON.stringify({
+        ...current,
+        boot: "fb62bbb1-1554-11ed-9e34-8e709fed757d",
+        version: 3,
+        token: "11111111-2222-4333-8444-555555555555",
+      }),
+    );
+    await expect(RunnerLock.acquire(otherBootLockPath)).rejects.toThrow("LOCKED");
+
+    // Spawn a child that acquires the lock and terminates without releasing.
+    const script = `import {RunnerLock} from ${JSON.stringify(new URL("./runner-lock.ts", import.meta.url).href)}; await RunnerLock.acquire(${JSON.stringify(lockPath)}); process.exit(0);`;
+    await promisify(execFile)(
+      process.execPath,
+      [
+        "--import",
+        pathToFileURL(createRequire(import.meta.url).resolve("tsx/esm")).href,
+        "--input-type=module",
+        "-e",
+        script,
+      ],
+      { timeout: 30_000, windowsHide: true },
+    );
+
+    const reclaimed = await RunnerLock.acquire(lockPath);
+    await reclaimed.check();
+    await reclaimed.release();
+  }, 90_000);
 });

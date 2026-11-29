@@ -70,6 +70,20 @@ jobs:
         shell: bash
         run: node apps/cli/scripts/test-package.mjs npm-artifact/flycockpit-chess-*.tgz
 
+  win-lock-test:
+    name: Windows RunnerLock tests
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --filter @cockpit-chess/cli... --include-workspace-root --ignore-scripts
+      - run: pnpm --filter @cockpit-chess/cli exec vitest run --config ../../vitest.config.ts src/runner-lock.test.ts
+
   compile:
     name: Compile binaries
     runs-on: ubuntu-latest
@@ -144,9 +158,9 @@ jobs:
       matrix:
         include:
           - { os: ubuntu-latest, asset: cockpit-chess-linux-x64 }
-          # GitHub has no `ubuntu-latest` label for arm64, so this lane names
-          # the newest GA arm64 image explicitly (Ubuntu 26.04).
-          - { os: ubuntu-26.04-arm, asset: cockpit-chess-linux-arm64 }
+          # GitHub has no `ubuntu-latest` label for arm64; pin the matching GA
+          # arm64 runner image explicitly (Ubuntu 24.04).
+          - { os: ubuntu-24.04-arm, asset: cockpit-chess-linux-arm64 }
           - { os: macos-latest, asset: cockpit-chess-darwin-arm64 }
           - { os: windows-latest, asset: cockpit-chess-windows-x64.exe }
     runs-on: ${{ matrix.os }}
