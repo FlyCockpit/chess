@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   CATALOG_TTL_MS,
   getBillingModelCatalog,
@@ -135,7 +135,11 @@ describe("getModelCatalog", () => {
 });
 
 describe("getBillingModelCatalog", () => {
-  beforeEach(() => resetModelCatalogCache());
+  beforeEach(() => {
+    resetModelCatalogCache();
+    vi.useFakeTimers({ toFake: ["Date"] });
+  });
+  afterEach(() => vi.useRealTimers());
   const priced = (prompt: string, completion: string) => async () =>
     Response.json({ data: [{ id: "vendor/model", pricing: { prompt, completion } }] });
 
@@ -157,6 +161,7 @@ describe("getBillingModelCatalog", () => {
     await getBillingModelCatalog([], Date.now(), priced("0.000001", "0.000002"));
     const failing = vi.fn(async () => new Response("down", { status: 503 }));
     const later = Date.now() + CATALOG_TTL_MS + 1;
+    vi.setSystemTime(later);
     await expect(getBillingModelCatalog([], later, failing)).rejects.toThrow(/stale/);
     // The picker still gets it, marked stale.
     expect((await getModelCatalog(later, failing)).stale).toBe(true);
