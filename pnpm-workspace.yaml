@@ -74,7 +74,8 @@ overrides:
   # minimatch 11 still exports from its CommonJS build, so lifting that one
   # consumer to v11 removes the vulnerable v2 copy instead of suppressing it.
   # v11 (not v10) also clears GHSA-g3hv-75wg-m249.
-  "filelist>minimatch": ^11.0.4
+  # 11.0.9 clears GHSA-cf2h-pxjq-68xw (quadratic compile time, >=11.0.0 <=11.0.6).
+  "filelist>minimatch": ^11.0.9
   # CVE-2026-44635 (JSON-path injection) is patched in 0.28.17. Pinned EXACT
   # to the newest mature compatible release to keep a single kysely in the tree:
   # better-auth peers `kysely ^0.28.17 || ^0.29.0`, and two copies of @better-auth/core split
