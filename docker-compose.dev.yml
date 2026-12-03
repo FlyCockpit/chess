@@ -18,7 +18,7 @@ name: cockpit-chess-dev
 
 services:
   postgres:
-    image: postgres:18
+    image: postgres:19
     container_name: cockpit-chess-dev-postgres
     environment:
       POSTGRES_DB: cockpit_chess
