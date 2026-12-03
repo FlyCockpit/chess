@@ -94,7 +94,10 @@
     "reviewNotice": "Borrador para revisión antes del lanzamiento. Estos términos y avisos requieren aprobación del operador para entrar en vigor. Los proveedores y los plazos de conservación aún requieren verificación del despliegue.",
     "navigation": "Información legal",
     "contactTitle": "Contacto y solicitudes",
-    "contactAddress": "contact@flycockpit.app",
+    "contactAddress": "support@flycockpit.app",
+    "securityContact": "Reporta vulnerabilidades de seguridad en privado por correo a esta dirección o mediante el reporte privado de vulnerabilidades de GitHub, no al contacto anterior:",
+    "securityAddress": "security@flycockpit.app",
+    "securityGithub": "Reporte privado de vulnerabilidades de GitHub",
     "signupIntro": "Antes de crear una cuenta, lee los términos y el aviso de privacidad. El servicio es para personas de 16 años o más.",
     "reportContact": "Para una solicitud de privacidad, información adicional o revisión de una decisión de moderación, escríbenos:",
     "terms": {
@@ -167,7 +170,7 @@
         "title": "Opciones, exportación y menores",
         "body": "Configuración → Perfil permite corregir nombre/idioma y exportar datos de cuenta JSON o partidas privadas/publicadas PGN. Vuelve a iniciar sesión en los últimos cinco minutos; aplican los segundos factores y un límite de descargas propio. Los archivos se descargan directamente, sin enlace por correo. JSON incluye metadatos seguros de conexiones/máquinas/límites actuales, tus reportes y explicaciones seguras sobre tus repeticiones; excluye contraseñas, tokens, claves, pruebas de seguridad, hashes de IP y otras personas reportantes/moderadoras. El cambio de correo no es de autoservicio. Escríbenos para acceso, corrección, eliminación, oposición o problemas de descarga; podemos verificar tu identidad. El ajedrez, límites y controles de seguridad son automáticos; la moderación la realiza la administración, sin prometer ausencia de automatización. El servicio es para mayores de 16 años inclusive. Si crees que conservamos datos de alguien menor, escríbenos para revisión y atención de su eliminación."
       },
-      "contact": "Envía solicitudes de privacidad, dudas sobre datos de menores, avisos de abuso y solicitudes de revisión al contacto siguiente. No envíes contraseñas ni claves de proveedores. Las revisiones se publicarán en este aviso fechado; revisa su fecha y escríbenos sobre cambios de prácticas. Los avisos de proveedores externos describen su propio procesamiento. Antes del lanzamiento se requieren aprobación del operador y verificación del despliegue.",
+      "contact": "Envía solicitudes de privacidad (acceso, corrección, eliminación, oposición o problemas de exportación), dudas sobre datos de menores, avisos de abuso y solicitudes de revisión al contacto siguiente. No envíes contraseñas ni claves de proveedores. Las revisiones se publicarán en este aviso fechado; revisa su fecha y escríbenos sobre cambios de prácticas. Los avisos de proveedores externos describen su propio procesamiento. Antes del lanzamiento se requieren aprobación del operador y verificación del despliegue.",
       "openrouterNotice": "Política de privacidad de OpenRouter",
       "cloudflareNotice": "Política de privacidad de Cloudflare"
     },

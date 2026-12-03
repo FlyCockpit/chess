@@ -79,9 +79,22 @@ describe.each([
     },
   );
 
+  it.each(["terms", "privacy"] as const)(
+    "names the support contact and the separate security contact on %s",
+    async (page) => {
+      const html = await render(page, lang);
+      expect(html).toContain('href="mailto:support@flycockpit.app"');
+      expect(html).toContain('href="mailto:security@flycockpit.app"');
+      expect(html).toContain(copy.legal.securityContact);
+      expect(html).toContain('href="https://github.com/FlyCockpit/chess/security/advisories/new"');
+      expect(html).toContain(copy.legal.securityGithub);
+      expect(html).not.toContain("contact@flycockpit.app");
+    },
+  );
+
   it("provides a real single contact and locale-preserving cross-links", async () => {
     const html = await render("terms", lang);
-    expect(html).toContain('href="mailto:contact@flycockpit.app"');
+    expect(html).toContain('href="mailto:support@flycockpit.app"');
     expect(html).toContain(`href="/${lang}/privacy"`);
     expect(html).toContain(`href="/${lang}/licenses"`);
     expect(await render("privacy", lang)).toContain(`href="/${lang}/terms"`);

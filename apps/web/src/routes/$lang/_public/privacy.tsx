@@ -33,7 +33,14 @@ function PrivacyPage() {
       ))}
       <LegalSection id="contact" title={t("legal.contactTitle")}>
         <p>{t("legal.privacy.contact")}</p>
-        <a href="mailto:contact@flycockpit.app">{t("legal.contactAddress")}</a>
+        <a href="mailto:support@flycockpit.app">{t("legal.contactAddress")}</a>
+        <p>{t("legal.securityContact")}</p>
+        <a href="mailto:security@flycockpit.app">{t("legal.securityAddress")}</a>
+        <p>
+          <a href="https://github.com/FlyCockpit/chess/security/advisories/new">
+            {t("legal.securityGithub")}
+          </a>
+        </p>
         <p>
           <a href="https://openrouter.ai/privacy">{t("legal.privacy.openrouterNotice")}</a>
           {" · "}

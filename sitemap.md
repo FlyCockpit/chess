@@ -10,7 +10,7 @@ The public footer links localized review drafts at `/{lang}/terms`, `/{lang}/pri
 and `/{lang}/licenses`. They share the arena shell, remain accessible signed in or
 out, and are included in `PUBLIC_PATHS`, `/sitemap.xml` and `/llms.txt`. Signup
 links to terms/privacy; published-replay reporting includes the single contact
-`contact@flycockpit.app`. Owner/counsel approval and deployment verification remain
+`support@flycockpit.app`. Owner/counsel approval and deployment verification remain
 required before launch. The licences page links the exact corresponding Stockfish
 source and GPL text without requiring an account.
 

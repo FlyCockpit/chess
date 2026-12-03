@@ -4,7 +4,7 @@
 
 ## Contact
 
-**FlyCockpit, LLC**, operating from the United States. Single service/privacy/data-request/abuse/moderation-review contact: **contact@flycockpit.app** (owner 2026-11-28 08:12Z). Launch is not directed at the EU; minimum age 16. Launch account mail is send-only through a relay, not a support inbox.
+**FlyCockpit, LLC**, operating from the United States. Single service/privacy/data-request/abuse/moderation-review contact: **support@flycockpit.app** (owner 2026-12-03). Security vulnerabilities go privately to **security@flycockpit.app** or GitHub private vulnerability reporting, not to this address. Launch is not directed at the EU; minimum age 16. Launch account mail is send-only through a relay, not a support inbox.
 
 ## Current public review copy
 
@@ -44,7 +44,11 @@ Anyone may report a published replay with a reason and optional bounded note; no
 
 Settings → Profile lets you correct your name/locale and export JSON account data or PGN private/published games. Sign in again within five minutes; existing second-factor rules and a separate download budget apply. Files download directly, without an email link. JSON includes safe connection/machine/current-limit metadata, your filed reports and safe statements about your replays; it excludes passwords, tokens, keys, security proofs, IP dedup hashes and other reporters/moderators. Email changes are not currently self-service. Contact us for access, correction, deletion, objection or a problem downloading; we may need to verify identity. Chess, rate limits and security checks are automated; content moderation is administrator-operated, not a promise of no automation. The service is for ages 16 and up. If you believe we hold an underage person’s data, contact us for review and deletion handling.
 
-Send privacy requests, child-data concerns, abuse notices and review requests to the address below. Do not send passwords or provider keys. This dated notice is where revisions will be posted; review its date for changes and contact us about changed practices. External provider notices describe their own processing. Owner approval and deployment verification remain required before launch.
+Send privacy requests (access, correction, deletion, objection or export problems), child-data concerns, abuse notices and review requests to the address below. Do not send passwords or provider keys. This dated notice is where revisions will be posted; review its date for changes and contact us about changed practices. External provider notices describe their own processing. Owner approval and deployment verification remain required before launch.
+
+support@flycockpit.app
+
+Report security vulnerabilities privately by email to this address or through GitHub private vulnerability reporting, not to the contact above: security@flycockpit.app · [GitHub private vulnerability reporting](https://github.com/FlyCockpit/chess/security/advisories/new).
 
 ## Approval and deployment checklist
 

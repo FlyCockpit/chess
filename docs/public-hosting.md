@@ -284,7 +284,8 @@ delivered-mail audit or live-edge success is implied by a green unit/Boat gate.
 ## Public launch configuration
 
 The public service is `https://chess.flycockpit.app`, operated by FlyCockpit,
-LLC in the USA. The contact is `contact@flycockpit.app`. Launch uses a send-only
+LLC in the USA. The contact is `support@flycockpit.app`; security reports go to
+`security@flycockpit.app`. Launch uses a send-only
 relay; receiving contact mail is a separate prerequisite. No DNS, firewall,
 provider, system service, tag, npm publication or deployment is performed by
 this runbook. Owner-only actions below are recipes to review and execute in the
@@ -747,9 +748,11 @@ provider configuration versions. A repository/Boat pass does **not** check these
 external facts. The batched project acceptance owns the live/browser rows.
 
 - [ ] Final landed F1 results and D1 legal pages match actual behavior and name
-  `contact@flycockpit.app`; owner approves terms/privacy/processor disclosures.
-- [ ] **contact@flycockpit.app receives mail (send a test and confirm delivery)**,
+  `support@flycockpit.app`; owner approves terms/privacy/processor disclosures.
+- [ ] **support@flycockpit.app receives mail (send a test and confirm delivery)**,
   including before the flycockpit.app mail server is launched.
+- [ ] **security@flycockpit.app receives mail (send a test and confirm delivery)**;
+  `SECURITY.md` and the legal pages name it for private vulnerability reports.
 - [ ] DNS/history/mail breadcrumb inventory, IPv4+IPv6 direct/alternate-port
   refusal, Host/SNI/other-zone denial, Full (strict), dedicated zone mTLS,
   current CF ranges and two-network exact-hop/spoof/limiter evidence pass.

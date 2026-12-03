@@ -94,7 +94,10 @@
     "reviewNotice": "Prelaunch review draft. Owner approval is required before these terms and notices take effect. Operational providers and retention settings still require deployment verification.",
     "navigation": "Legal information",
     "contactTitle": "Contact and requests",
-    "contactAddress": "contact@flycockpit.app",
+    "contactAddress": "support@flycockpit.app",
+    "securityContact": "Report security vulnerabilities privately by email to this address or through GitHub private vulnerability reporting, not to the contact above:",
+    "securityAddress": "security@flycockpit.app",
+    "securityGithub": "GitHub private vulnerability reporting",
     "signupIntro": "Before creating an account, read the terms and privacy notice. The service is for people aged 16 or older.",
     "reportContact": "For a privacy request, additional information or a review of a moderation decision, contact us:",
     "terms": {
@@ -167,7 +170,7 @@
         "title": "Your choices, export and children",
         "body": "Settings → Profile lets you correct your name/locale and export JSON account data or PGN private/published games. Sign in again within five minutes; existing second-factor rules and a separate download budget apply. Files download directly, without an email link. JSON includes safe connection/machine/current-limit metadata, your filed reports and safe statements about your replays; it excludes passwords, tokens, keys, security proofs, IP dedup hashes and other reporters/moderators. Email changes are not currently self-service. Contact us for access, correction, deletion, objection or a problem downloading; we may need to verify identity. Chess, rate limits and security checks are automated; content moderation is administrator-operated, not a promise of no automation. The service is for ages 16 and up. If you believe we hold an underage person’s data, contact us for review and deletion handling."
       },
-      "contact": "Send privacy requests, child-data concerns, abuse notices and review requests to the address below. Do not send passwords or provider keys. This dated notice is where revisions will be posted; review its date for changes and contact us about changed practices. External provider notices describe their own processing. Owner approval and deployment verification remain required before launch.",
+      "contact": "Send privacy requests (access, correction, deletion, objection or export problems), child-data concerns, abuse notices and review requests to the address below. Do not send passwords or provider keys. This dated notice is where revisions will be posted; review its date for changes and contact us about changed practices. External provider notices describe their own processing. Owner approval and deployment verification remain required before launch.",
       "openrouterNotice": "OpenRouter privacy policy",
       "cloudflareNotice": "Cloudflare privacy policy"
     },

@@ -69,7 +69,7 @@ export function ReplayReportDialog({ slug }: { slug: string }) {
           <p className="text-sm text-muted-foreground">
             {t("common:legal.reportContact")}{" "}
             <a
-              href="mailto:contact@flycockpit.app"
+              href="mailto:support@flycockpit.app"
               className="inline-flex min-h-11 items-center break-all underline underline-offset-4"
             >
               {t("common:legal.contactAddress")}

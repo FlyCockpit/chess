@@ -4,7 +4,7 @@
 
 ## Contact
 
-**FlyCockpit, LLC**, operating from the United States. Single service/privacy/data-request/abuse/moderation-review contact: **contact@flycockpit.app** (owner 2026-11-28 08:12Z). Launch is not directed at the EU; minimum age 16. Launch account mail is send-only through a relay, not a support inbox.
+**FlyCockpit, LLC**, operating from the United States. Single service/privacy/data-request/abuse/moderation-review contact: **support@flycockpit.app** (owner 2026-12-03). Security vulnerabilities go privately to **security@flycockpit.app** or GitHub private vulnerability reporting, not to this address. Launch is not directed at the EU; minimum age 16. Launch account mail is send-only through a relay, not a support inbox.
 
 ## Current public review copy
 
@@ -37,6 +37,10 @@ Anyone can use Report replay on a published replay, without signing in. Choose a
 Settings → Profile offers JSON account data and PGN game downloads after re-sign-in within five minutes. Settings → Security offers account deletion after recent sign-in and typing DELETE; administrators must transfer authority first. Acceptance blocks access and begins cleanup; it is not completed erasure. Private games are deleted. Published games remain as “deleted user”, with moves, board, safe model names, prompt/settings and numerical results; identifying titles, names, comments, raw replies and tool text are removed. They receive neutral URLs and old identifying links stop working. Hidden games stay hidden. Minimal official records persist independently. The privacy notice explains backups and the restricted restore-suppression register. Your local files and provider accounts are outside this cleanup.
 
 Use this single contact for service questions, privacy requests, abuse notices and moderation review. The launch mail relay only sends account messages; reply to the contact address rather than treating those messages as a support channel. Software rights are governed by the linked licences. These draft service terms add no restrictions to Stockfish’s GPL rights. Owner/counsel must approve final legal provisions before launch; this draft chooses no dispute forum, warranty exclusion or waiver of mandatory rights.
+
+support@flycockpit.app
+
+Report security vulnerabilities privately by email to this address or through GitHub private vulnerability reporting, not to the contact above: security@flycockpit.app · [GitHub private vulnerability reporting](https://github.com/FlyCockpit/chess/security/advisories/new).
 
 ## Approval and deployment checklist
 

@@ -31,7 +31,14 @@ function TermsPage() {
       ))}
       <LegalSection id="contact" title={t("legal.contactTitle")}>
         <p>{t("legal.terms.contact")}</p>
-        <a href="mailto:contact@flycockpit.app">{t("legal.contactAddress")}</a>
+        <a href="mailto:support@flycockpit.app">{t("legal.contactAddress")}</a>
+        <p>{t("legal.securityContact")}</p>
+        <a href="mailto:security@flycockpit.app">{t("legal.securityAddress")}</a>
+        <p>
+          <a href="https://github.com/FlyCockpit/chess/security/advisories/new">
+            {t("legal.securityGithub")}
+          </a>
+        </p>
         <p>
           <Link to="/$lang/privacy" params={{ lang }}>
             {t("legal.privacy.title")}
