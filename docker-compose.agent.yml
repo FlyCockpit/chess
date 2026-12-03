@@ -22,7 +22,7 @@
 
 services:
   postgres:
-    image: postgres:18
+    image: postgres:19
     environment:
       POSTGRES_DB: cockpit_chess
       POSTGRES_USER: postgres
