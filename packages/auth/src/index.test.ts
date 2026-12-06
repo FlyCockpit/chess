@@ -273,7 +273,18 @@ type CapturedOptions = {
     sendOnSignIn?: boolean;
   };
   user?: Record<string, unknown>;
-  advanced?: { ipAddress?: { disableIpTracking?: boolean } };
+  advanced?: {
+    ipAddress?: { disableIpTracking?: boolean };
+    useSecureCookies?: boolean;
+    cookiePrefix?: string;
+    defaultCookieAttributes?: {
+      httpOnly?: boolean;
+      secure?: boolean;
+      path?: string;
+      sameSite?: "none" | "lax" | "strict";
+      domain?: string;
+    };
+  };
   session?: {
     cookieCache?: { enabled?: boolean; maxAge?: number };
     additionalFields?: Record<string, { type?: string; required?: boolean; input?: boolean }>;
@@ -329,6 +340,231 @@ describe("Better-Auth config", () => {
       required: false,
       input: false,
     });
+  });
+
+  it("disables session IP tracking and uses __Host- cookies on HTTPS/production", async () => {
+    expect(options.advanced).toEqual({
+      ipAddress: { disableIpTracking: true },
+      useSecureCookies: false,
+      cookiePrefix: "__Host-better-auth",
+      defaultCookieAttributes: {
+        httpOnly: true,
+        secure: true,
+        path: "/",
+      },
+    });
+    const { resolveAuthCookieConfig } = await import("./cookie-config");
+    expect(
+      resolveAuthCookieConfig({
+        betterAuthUrl: "https://app.example.test",
+        nodeEnv: "production",
+        isCrossOrigin: false,
+      }),
+    ).toEqual({
+      useSecureCookies: false,
+      cookiePrefix: "__Host-better-auth",
+      defaultCookieAttributes: { httpOnly: true, secure: true, path: "/" },
+    });
+    expect(
+      resolveAuthCookieConfig({
+        betterAuthUrl: "https://chess.localhost",
+        nodeEnv: "development",
+        isCrossOrigin: false,
+      }),
+    ).toEqual({
+      useSecureCookies: false,
+      cookiePrefix: "__Host-better-auth",
+      defaultCookieAttributes: { httpOnly: true, secure: true, path: "/" },
+    });
+    expect(
+      resolveAuthCookieConfig({
+        betterAuthUrl: "https://api.example.test",
+        nodeEnv: "production",
+        isCrossOrigin: true,
+      }),
+    ).toEqual({
+      useSecureCookies: false,
+      cookiePrefix: "__Host-better-auth",
+      defaultCookieAttributes: { sameSite: "none", secure: true, httpOnly: true, path: "/" },
+    });
+    expect(
+      resolveAuthCookieConfig({
+        betterAuthUrl: "http://localhost:3000",
+        nodeEnv: "development",
+        isCrossOrigin: false,
+      }),
+    ).toEqual({
+      useSecureCookies: false,
+      cookiePrefix: "better-auth",
+      defaultCookieAttributes: { httpOnly: true, secure: false, path: "/" },
+    });
+    expect(
+      resolveAuthCookieConfig({
+        betterAuthUrl: "http://localhost:3000",
+        nodeEnv: "development",
+        isCrossOrigin: true,
+      }),
+    ).toEqual({
+      useSecureCookies: false,
+      cookiePrefix: "better-auth",
+      defaultCookieAttributes: { sameSite: "none", secure: true, httpOnly: true, path: "/" },
+    });
+  });
+
+  it("emits RFC 6265bis __Host- cookies on HTTPS, rejects legacy __Secure- cookies, and falls back on plain HTTP", async () => {
+    const { betterAuth: realBetterAuth } =
+      await vi.importActual<typeof import("better-auth")>("better-auth");
+    const { memoryAdapter } = await import("better-auth/adapters/memory");
+    const { resolveAuthCookieConfig } = await import("./cookie-config");
+    const { admin: realAdmin, twoFactor: realTwoFactor } =
+      await vi.importActual<typeof import("better-auth/plugins")>("better-auth/plugins");
+
+    const httpsDb: Record<string, Record<string, unknown>[]> = {
+      user: [],
+      account: [],
+      session: [],
+      twoFactor: [],
+    };
+    const httpsAuth = realBetterAuth({
+      baseURL: "https://app.example.test",
+      secret: "disposable-unit-test-secret-with-no-external-use",
+      database: memoryAdapter(httpsDb),
+      advanced: {
+        ipAddress: { disableIpTracking: true },
+        ...resolveAuthCookieConfig({
+          betterAuthUrl: "https://app.example.test",
+          nodeEnv: "production",
+          isCrossOrigin: false,
+        }),
+      },
+      emailAndPassword: { enabled: true },
+      rateLimit: { enabled: false },
+      plugins: [realAdmin({ defaultRole: "user" }), realTwoFactor({ issuer: "Cockpit Chess" })],
+    });
+    const ctx = await httpsAuth.$context;
+    for (const cookieKey of ["session_token", "two_factor", "admin_session"]) {
+      const cookie = ctx.createAuthCookie(cookieKey);
+      expect(cookie.name).toBe(`__Host-better-auth.${cookieKey}`);
+      expect(cookie.attributes.secure).toBe(true);
+      expect(cookie.attributes.httpOnly).toBe(true);
+      expect(cookie.attributes.path).toBe("/");
+      expect(cookie.attributes.domain).toBeUndefined();
+    }
+
+    const signedUp = await httpsAuth.handler(
+      new Request("https://app.example.test/api/auth/sign-up/email", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin: "https://app.example.test",
+        },
+        body: JSON.stringify({
+          name: "Host Cookie",
+          email: "host-cookie@example.test",
+          password: "test-password-12345",
+        }),
+      }),
+    );
+    expect(signedUp.status).toBe(200);
+    const setCookies = signedUp.headers.getSetCookie();
+    const sessionSetCookie = setCookies.find((c) =>
+      c.startsWith("__Host-better-auth.session_token="),
+    );
+    expect(sessionSetCookie).toBeDefined();
+    expect(sessionSetCookie).toMatch(/;\s*Secure(?:;|$)/i);
+    expect(sessionSetCookie).toMatch(/;\s*HttpOnly(?:;|$)/i);
+    expect(sessionSetCookie).toMatch(/;\s*Path=\/(?:;|$)/i);
+    expect(sessionSetCookie).not.toMatch(/;\s*Domain=/i);
+
+    const hostPair = sessionSetCookie?.split(";")[0] ?? "";
+    const okSession = await httpsAuth.handler(
+      new Request("https://app.example.test/api/auth/get-session", {
+        headers: { cookie: hostPair },
+      }),
+    );
+    expect(await okSession.json()).toMatchObject({
+      user: { email: "host-cookie@example.test" },
+    });
+
+    // Legacy pre-upgrade `__Secure-` cookies carrying the same value are not
+    // accepted (one-time sign-out on upgrade).
+    const legacyPair = hostPair.replace(/^__Host-/, "__Secure-");
+    const legacySession = await httpsAuth.handler(
+      new Request("https://app.example.test/api/auth/get-session", {
+        headers: { cookie: legacyPair },
+      }),
+    );
+    expect(await legacySession.json()).toBeNull();
+
+    // Sign-out expires the __Host- cookie with matching host-prefix attributes.
+    const signedOut = await httpsAuth.handler(
+      new Request("https://app.example.test/api/auth/sign-out", {
+        method: "POST",
+        headers: {
+          origin: "https://app.example.test",
+          cookie: hostPair,
+        },
+      }),
+    );
+    expect(signedOut.status).toBe(200);
+    const expired = signedOut.headers
+      .getSetCookie()
+      .find((c) => c.startsWith("__Host-better-auth.session_token=;"));
+    expect(expired).toBeDefined();
+    expect(expired).toMatch(/Max-Age=0/i);
+    expect(expired).toMatch(/;\s*Secure(?:;|$)/i);
+    expect(expired).toMatch(/;\s*Path=\/(?:;|$)/i);
+    expect(expired).not.toMatch(/;\s*Domain=/i);
+
+    // Plain-HTTP dev/test falls back to unprefixed cookies without Secure.
+    const httpDb: Record<string, Record<string, unknown>[]> = {
+      user: [],
+      account: [],
+      session: [],
+    };
+    const httpAuth = realBetterAuth({
+      baseURL: "http://localhost:3000",
+      secret: "disposable-unit-test-secret-with-no-external-use",
+      database: memoryAdapter(httpDb),
+      advanced: {
+        ipAddress: { disableIpTracking: true },
+        ...resolveAuthCookieConfig({
+          betterAuthUrl: "http://localhost:3000",
+          nodeEnv: "development",
+          isCrossOrigin: false,
+        }),
+      },
+      emailAndPassword: { enabled: true },
+      rateLimit: { enabled: false },
+    });
+    const httpSignedUp = await httpAuth.handler(
+      new Request("http://localhost:3000/api/auth/sign-up/email", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin: "http://localhost:3000",
+        },
+        body: JSON.stringify({
+          name: "Http Dev",
+          email: "http-dev@example.test",
+          password: "test-password-12345",
+        }),
+      }),
+    );
+    expect(httpSignedUp.status).toBe(200);
+    const httpSetCookie = httpSignedUp.headers
+      .getSetCookie()
+      .find((c) => c.startsWith("better-auth.session_token="));
+    expect(httpSetCookie).toBeDefined();
+    expect(httpSetCookie).not.toMatch(/;\s*Secure(?:;|$)/i);
+    expect(httpSetCookie).toMatch(/;\s*Path=\/(?:;|$)/i);
+    expect(httpSetCookie).not.toMatch(/;\s*Domain=/i);
+    const httpSession = await httpAuth.handler(
+      new Request("http://localhost:3000/api/auth/get-session", {
+        headers: { cookie: httpSetCookie?.split(";")[0] ?? "" },
+      }),
+    );
+    expect(await httpSession.json()).toMatchObject({ user: { email: "http-dev@example.test" } });
   });
   it("refuses every new session, including SSO callbacks, for a deletion-pending account", async () => {
     const before = options.databaseHooks?.session?.create?.before;

@@ -120,3 +120,10 @@ Accepted residuals: an attacker who still knows the old password could sign in a
 ## Admin access changes
 
 The Users page confirms promotion/demotion with the target's name and email. `users.setRole`, `users.archive`, and `users.remove` share `withAdminRemovalGuard`: target read, active verified admin count and write run in a Serializable transaction. The last active verified admin cannot be removed; serialization conflicts are retryable. Multi-role matching and expired-ban semantics mirror the existing auth helpers. Stable refusal reasons are localized in en-US/es-MX. Successful role changes log one structured `users.role_changed` audit event after commit (this app has no audit table); no-op writes log nothing. Parallel Better Auth role, ban, remove and access-field writes are blocked at the existing admin gate; the app uses oRPC for them.
+
+## Session cookies
+
+Over HTTPS (every production deploy, plus HTTPS local dev such as portless `https://chess.localhost`), Better-Auth emits `__Host-`-prefixed cookies (`__Host-better-auth.session_token`, `__Host-better-auth.two_factor`, `__Host-better-auth.admin_session`, etc.) with `Secure`, `HttpOnly`, `Path=/`, and no `Domain` (`packages/auth/src/cookie-config.ts`, `useSecureCookies: false`, `crossSubDomainCookies` disabled). Browsers bind `__Host-` cookies to this exact host so a compromised sibling subdomain cannot plant or overwrite session, 2FA, or admin-impersonation cookies.
+
+- **Plain HTTP dev/test:** Browsers reject `__Host-` / `Secure` cookies on plain `http://` URLs. When `BETTER_AUTH_URL` starts with `http://` outside production, `resolveAuthCookieConfig` falls back to unprefixed `better-auth.*` cookies (`secure: false` unless `CORS_ORIGIN` is set).
+- **Upgrade impact (one-time sign-out):** Upgrading an existing deployment from Better-Auth's default `__Secure-better-auth.*` cookies to `__Host-better-auth.*` signs browser sessions out once because old `__Secure-` cookies are no longer read. Users simply sign in again; CLI device sessions, runner credentials, and API keys are unaffected.

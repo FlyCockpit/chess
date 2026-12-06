@@ -25,6 +25,7 @@ import {
   noteVerificationWrite,
 } from "./account-activation.js";
 import { isOwnerActive } from "./account-deletion.js";
+import { resolveAuthCookieConfig } from "./cookie-config.js";
 import {
   passwordChangeRevocationTarget,
   revokeCredentialsAfterPasswordChange,
@@ -76,6 +77,11 @@ import { createVerificationEmailDispatcher } from "./verification-email-delivery
 const ssoEnabled = SSO_ENABLED;
 const forceSso = FORCE_SSO;
 const isCrossOrigin = !!env.CORS_ORIGIN;
+const cookieConfig = resolveAuthCookieConfig({
+  betterAuthUrl: env.BETTER_AUTH_URL,
+  nodeEnv: env.NODE_ENV,
+  isCrossOrigin,
+});
 // The web app's origin: CORS_ORIGIN when the SPA is served from a different
 // host than this API, else the API origin itself (single-origin deploys).
 const webOrigin = env.CORS_ORIGIN ?? env.BETTER_AUTH_URL;
@@ -300,9 +306,9 @@ export const auth = betterAuth({
     // Minimize collection; app IP budgets still use the canonical server
     // resolver. Existing rows are not erased here (see docs/public-hosting.md).
     ipAddress: { disableIpTracking: true },
-    defaultCookieAttributes: isCrossOrigin
-      ? { sameSite: "none", secure: true, httpOnly: true }
-      : { httpOnly: true, secure: env.NODE_ENV === "production" },
+    // Emit `__Host-better-auth.*` on HTTPS/production (Secure, Path=/, no Domain)
+    // and plain `better-auth.*` on plain-HTTP dev/test (./cookie-config.ts).
+    ...cookieConfig,
   },
   // Better-Auth ships its own rate limiter, enabled by default in production
   // only. We turn it OFF and rely on the Redis-backed limiters in
