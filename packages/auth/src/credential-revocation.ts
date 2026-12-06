@@ -87,7 +87,7 @@ function cancelActiveHostedMatchesWrites(
 }
 
 /**
- * Better Auth 1.7.18 two-factor rows: challenges and trusted devices carry
+ * Better Auth 1.7.29 two-factor rows: challenges and trusted devices carry
  * userId in value, but pending OTPs and attempt counters carry a code/count
  * and key off the challenge identifier. Snapshot those identifiers and delete
  * all related rows in one statement, inside the credential-lock transaction.
@@ -161,7 +161,7 @@ async function runRevocation(
 
 /**
  * Pre-commit sweep: fail closed before Better-Auth can consume the reset token
- * or change the password. Mirror 1.7.18's body-or-query token and strict expiry
+ * or change the password. Mirror 1.7.29's body-or-query token and strict expiry
  * comparison; invalid tokens are left to the endpoint to reject.
  */
 export async function revokeCredentialsBeforePasswordReset(ctx: {

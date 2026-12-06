@@ -616,8 +616,11 @@ describe("session authentication proof (real Better-Auth rotations)", { timeout:
     const parent = sessionsOf()[0];
     if (!parent) throw new Error("missing initial session");
     const authenticatedAt = new Date(Date.now() - 86_400_000);
+    // Keep the parent's fresh `createdAt` and backdate only `authenticatedAt`:
+    // Better Auth 1.7.29 preserves `createdAt` across rotations, so keeping
+    // them distinct proves the rotated session inherits `authenticatedAt` from
+    // the durable parent row rather than copying `createdAt` or `updatedAt`.
     parent.authenticatedAt = authenticatedAt;
-    parent.createdAt = authenticatedAt;
     // No password account remains: the actual pinned plugin follows its SSO-only
     // enrollment path and rotates a session without primary authentication.
     tables.db.account = [
@@ -629,9 +632,15 @@ describe("session authentication proof (real Better-Auth rotations)", { timeout:
     expect(rotated.status).toBe(200);
     const current = sessionsOf()[0];
     expect(current?.id).not.toBe(parent.id);
-    if (!(current?.createdAt instanceof Date) || !(current.authenticatedAt instanceof Date))
+    expect(current?.token).not.toBe(parent.token);
+    if (
+      !(current?.createdAt instanceof Date) ||
+      !(current.updatedAt instanceof Date) ||
+      !(current.authenticatedAt instanceof Date)
+    )
       throw new Error("missing rotated session dates");
     expect(current.createdAt.getTime()).toBeGreaterThan(authenticatedAt.getTime());
+    expect(current.updatedAt.getTime()).toBeGreaterThan(authenticatedAt.getTime());
     expect(current.authenticatedAt).toEqual(authenticatedAt);
     expect(current.authenticatedAt.getTime()).toBeLessThan(Date.now() - 300_000);
   });

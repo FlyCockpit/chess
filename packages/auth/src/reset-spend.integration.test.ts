@@ -9,6 +9,9 @@ const fixture = vi.hoisted(() => {
   type Row = Record<string, unknown>;
   const tables: Record<string, Row[]> = {};
   const events: string[] = [];
+  const txEvents: string[] = [];
+  let nextTxId = 0;
+  const txIds = new WeakMap<object, string>();
   let connections = 0;
   const controls = { injectLateRows: false, failAfterCallback: false };
   let peak = 0;
@@ -26,10 +29,26 @@ const fixture = vi.hoisted(() => {
         const condition = value as Row;
         if ("startsWith" in condition && !String(have).startsWith(String(condition.startsWith)))
           return false;
-        if ("not" in condition && have === condition.not) return false;
+        if ("not" in condition) {
+          const expected =
+            condition.not && typeof condition.not === "object" && "equals" in (condition.not as Row)
+              ? (condition.not as Row).equals
+              : condition.not;
+          if (have === expected) return false;
+        }
         if (
           "gt" in condition &&
           !(have instanceof Date && condition.gt instanceof Date && have > condition.gt)
+        )
+          return false;
+        if (
+          "gte" in condition &&
+          !(have instanceof Date && condition.gte instanceof Date && have >= condition.gte)
+        )
+          return false;
+        if (
+          "lte" in condition &&
+          !(have instanceof Date && condition.lte instanceof Date && have <= condition.lte)
         )
           return false;
         if ("in" in condition && !(condition.in as unknown[]).includes(have)) return false;
@@ -116,8 +135,17 @@ const fixture = vi.hoisted(() => {
     connections++;
     peak = Math.max(peak, connections);
     const snapshot = structuredClone(tables);
+    const txId = `tx-${++nextTxId}`;
+    const txClient: typeof client = {
+      ...client,
+      $executeRaw: async (sql: TemplateStringsArray, key: string) => {
+        txEvents.push(`${txId}:lock:${key}`);
+        return client.$executeRaw(sql, key);
+      },
+    };
+    txIds.set(txClient, txId);
     try {
-      const result = await (work as (tx: typeof client) => Promise<unknown>)(client);
+      const result = await (work as (tx: typeof client) => Promise<unknown>)(txClient);
       if (
         controls.failAfterCallback &&
         snapshot.account?.some(
@@ -155,6 +183,9 @@ const fixture = vi.hoisted(() => {
     tables,
     client,
     events,
+    txEvents,
+    txIdOf: (dbClient: unknown) =>
+      dbClient && typeof dbClient === "object" ? txIds.get(dbClient) : undefined,
     match,
     controls,
     connections: () => connections,
@@ -192,7 +223,27 @@ vi.mock("@cockpit-chess/mailer", () => ({
 }));
 vi.mock("better-auth/adapters/prisma", async () => {
   const { memoryAdapter } = await import("better-auth/adapters/memory");
-  return { prismaAdapter: () => memoryAdapter(fixture.tables) };
+  return {
+    prismaAdapter: (dbClient: unknown) => {
+      const base = memoryAdapter(fixture.tables);
+      const txId = fixture.txIdOf(dbClient);
+      if (!txId) return base;
+      return (options: Parameters<typeof base>[0]) => {
+        const inner = base(options);
+        return {
+          ...inner,
+          deleteMany: async (args: Parameters<typeof inner.deleteMany>[0]) => {
+            fixture.txEvents.push(`${txId}:adapter:deleteMany:${args.model.toLowerCase()}`);
+            return inner.deleteMany(args);
+          },
+          consumeOne: async (args: Parameters<typeof inner.consumeOne>[0]) => {
+            fixture.txEvents.push(`${txId}:adapter:consumeOne:${args.model.toLowerCase()}`);
+            return inner.consumeOne(args);
+          },
+        };
+      };
+    },
+  };
 });
 const { auth } = await import("./index");
 const { withPasswordWriteLock } = await import("./password-write-lock");
@@ -244,11 +295,14 @@ const reset = (token: string) =>
     }),
   );
 async function link(token: string, mailed = false) {
+  const now = new Date();
   await fixture.client.verification.create({
     data: {
       identifier: `reset-password:${token}`,
       value: userId,
-      expiresAt: new Date(Date.now() + 60_000),
+      expiresAt: new Date(now.getTime() + 60_000),
+      createdAt: now,
+      updatedAt: now,
     },
   });
   if (mailed) await recordResetLinkMailed({ token, userId, email });
@@ -263,6 +317,7 @@ beforeEach(() => {
   fixture.setLockBarrier();
   fixture.setReadBarrier();
   fixture.events.length = 0;
+  fixture.txEvents.length = 0;
   fixture.controls.injectLateRows = false;
   fixture.controls.failAfterCallback = false;
   for (const key of Object.keys(fixture.tables)) delete fixture.tables[key];
@@ -728,8 +783,62 @@ describe("selective reset spend and activation through production hooks", () => 
       after.mockRestore();
     }
   });
+  it("admits reset spend and acquires owner lock once before Better Auth 1.7.29 deleteMany-before-consumeOne", async () => {
+    await link("mailed", true);
+    const latest = fixture.tables.verification!.find(
+      (row) => row.identifier === "reset-password:mailed",
+    )!;
+    const olderTime = new Date((latest.createdAt as Date).getTime() - 10_000);
+    // Insert an expired older duplicate BEFORE latest so createdAt DESC selection is required.
+    fixture.tables.verification!.unshift({
+      id: "duplicate-older-reset-row",
+      identifier: "reset-password:mailed",
+      value: userId,
+      expiresAt: new Date(Date.now() - 60_000),
+      createdAt: olderTime,
+      updatedAt: olderTime,
+    });
+    fixture.events.length = 0;
+    fixture.txEvents.length = 0;
+    expect((await reset("mailed")).status).toBe(200);
+    expect(
+      fixture.tables.verification!.filter((row) =>
+        String(row.identifier).startsWith("reset-password:"),
+      ),
+    ).toEqual([]);
+    expect(user().emailVerified).toBe(true);
+    expect(credential().password).toBe("hash:mailed-password-12345");
+    const deleteEvent = fixture.txEvents.find((event) =>
+      event.endsWith(":adapter:deleteMany:verification"),
+    );
+    expect(deleteEvent).toBeDefined();
+    const spendingTx = deleteEvent!.split(":")[0]!;
+    const txLog = fixture.txEvents.filter((event) => event.startsWith(`${spendingTx}:`));
+    const cliLockIndices = txLog
+      .map((event, idx) => (event === `${spendingTx}:lock:cli-credentials:${userId}` ? idx : -1))
+      .filter((idx) => idx >= 0);
+    const setupLockIndices = txLog
+      .map((event, idx) => (event === `${spendingTx}:lock:set-password-link:${userId}` ? idx : -1))
+      .filter((idx) => idx >= 0);
+    const deleteManyIdx = txLog.indexOf(`${spendingTx}:adapter:deleteMany:verification`);
+    const consumeOneIdx = txLog.indexOf(`${spendingTx}:adapter:consumeOne:verification`);
+    // Inside the spending tx: CLI lock -> setup lock -> duplicate deleteMany -> consumeOne,
+    // with admission and lock acquisition happening once (not repeated on consumeOne).
+    expect(cliLockIndices).toHaveLength(1);
+    expect(setupLockIndices).toHaveLength(1);
+    expect(deleteManyIdx).toBeGreaterThan(-1);
+    expect(consumeOneIdx).toBeGreaterThan(-1);
+    expect(cliLockIndices[0]!).toBeLessThan(setupLockIndices[0]!);
+    expect(setupLockIndices[0]!).toBeLessThan(deleteManyIdx);
+    expect(deleteManyIdx).toBeLessThan(consumeOneIdx);
+    // Across the whole request: admission takes set-password-link once, and post-reset
+    // cleanup takes it once more in its own transaction.
+    expect(fixture.events.filter((key) => key === `set-password-link:${userId}`)).toHaveLength(2);
+  });
+
   it("rolls back token, proof and verification when the password commit fails", async () => {
     await link("mailed", true);
+    fixture.txEvents.length = 0;
     const update = vi
       .spyOn(context.internalAdapter, "updatePassword")
       .mockRejectedValueOnce(new Error("write unavailable"));
@@ -739,8 +848,20 @@ describe("selective reset spend and activation through production hooks", () => 
     expect(
       fixture.tables.verification?.some((row) => row.identifier === "reset-password:mailed"),
     ).toBe(true);
+    const failedSpendingTx = fixture.txEvents
+      .find((event) => event.endsWith(":adapter:deleteMany:verification"))
+      ?.split(":")[0];
+    expect(failedSpendingTx).toBeDefined();
+    expect(fixture.txEvents).toContain(`${failedSpendingTx}:lock:set-password-link:${userId}`);
     update.mockRestore();
+    fixture.txEvents.length = 0;
     expect((await reset("mailed")).status).toBe(200);
     expect(user().emailVerified).toBe(true);
+    const retrySpendingTx = fixture.txEvents
+      .find((event) => event.endsWith(":adapter:deleteMany:verification"))
+      ?.split(":")[0];
+    expect(retrySpendingTx).toBeDefined();
+    expect(retrySpendingTx).not.toBe(failedSpendingTx);
+    expect(fixture.txEvents).toContain(`${retrySpendingTx}:lock:set-password-link:${userId}`);
   });
 });

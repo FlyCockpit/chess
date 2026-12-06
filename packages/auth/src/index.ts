@@ -334,7 +334,7 @@ export const auth = betterAuth({
           path === "/device/token"
         );
       if (validateWrite) {
-        // Better Auth 1.7.18 /update-user can renew a cached session. Verify
+        // Better Auth 1.7.29 /update-user can renew a cached session. Verify
         // its signed token's database row to prevent a revoked-cache chain.
         const token = await ctx.getSignedCookie(
           ctx.context.authCookies.sessionToken.name,

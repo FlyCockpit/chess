@@ -5,7 +5,7 @@ import type { Prisma } from "@cockpit-chess/db";
  * owner's credential/setup locks are held, BEFORE deleting their machines.
  * A full page means the caller must retry; failures must keep deletion pending.
  *
- * Better Auth 1.7.18 stores email verification in a user-id-bound signed JWT,
+ * Better Auth 1.7.29 stores email verification in a user-id-bound signed JWT,
  * not a Verification row. Unbound OAuth sign-in state has no account identity.
  * Database-backed account-link state does, under auth-state:<nonce>.
  */
