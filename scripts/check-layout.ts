@@ -87,8 +87,14 @@ export interface Probe {
     fill: string;
     popover: string;
     title: number;
+    description?: number | null;
     badge: number;
     button: number | null;
+    left?: number;
+    right?: number;
+    titleClipped?: boolean;
+    descClipped?: boolean;
+    viewportAriaLive?: string | null;
   } | null;
 }
 
@@ -96,6 +102,8 @@ export interface Expect {
   footer: boolean;
   /** The theme the stored choice asks for; the OS is set to the opposite one. */
   toast?: "light" | "dark";
+  /** Require a card toast with `[data-sileo-description]` (not just a compact pill). */
+  toastDescription?: boolean;
 }
 
 /** Returns one message per broken rule; empty means the page passes. */
@@ -146,12 +154,32 @@ export function judgeLayout(page: string, probe: Probe, expect: Expect): string[
         );
       for (const [part, ratio] of [
         ["title", toast.title],
+        ["description", toast.description ?? null],
         ["badge", toast.badge],
         ["action", toast.button],
       ] as const) {
         if (ratio !== null && ratio < 4.5)
           bad.push(`${page}: toast ${part} contrast ${ratio}:1 is below 4.5:1`);
       }
+      if (
+        expect.toastDescription &&
+        (toast.description === null || toast.description === undefined)
+      )
+        bad.push(
+          `${page}: expected a description-bearing toast, but no [data-sileo-description] rendered`,
+        );
+      if (
+        toast.left !== undefined &&
+        toast.right !== undefined &&
+        (toast.left < 0 || toast.right > probe.vw)
+      )
+        bad.push(`${page}: toast spans ${toast.left}…${toast.right}px, outside 0…${probe.vw}px`);
+      if (toast.titleClipped) bad.push(`${page}: toast title is horizontally clipped`);
+      if (toast.descClipped) bad.push(`${page}: toast description is clipped`);
+      if (toast.viewportAriaLive !== undefined && toast.viewportAriaLive !== "off")
+        bad.push(
+          `${page}: sileo viewport aria-live is "${toast.viewportAriaLive}", expected "off" (duplicate SR announcement)`,
+        );
     }
   }
   return bad;
@@ -455,10 +483,35 @@ const PROBE = `(async () => {
     document.body.append(probe);
     const popover = rgb(getComputedStyle(probe).color);
     probe.remove();
-    const fill = rgb(getComputedStyle(pill).fill);
+    const toastEl = document.querySelector("[data-sileo-viewport] [data-sileo-toast]");
+    const hasCard = Boolean(toastEl && toastEl.querySelector("[data-sileo-content]"));
+    const fill = hasCard && toastEl ? rgb(getComputedStyle(toastEl).backgroundColor) : rgb(getComputedStyle(pill).fill);
     const color = (sel) => { const el = document.querySelector("[data-sileo-viewport] " + sel); return el ? rgb(getComputedStyle(el).color) : null; };
-    const title = color("[data-sileo-title]"), badge = color("[data-sileo-badge]"), button = color("[data-sileo-button]");
-    out.toast = { dark: html.classList.contains("dark"), fill: fill.join(","), popover: popover.join(","), title: title ? ratio(title, fill) : 0, badge: badge ? ratio(badge, fill) : 0, button: button ? ratio(button, fill) : null };
+    const title = color("[data-sileo-title]"), description = color("[data-sileo-description]"), badge = color("[data-sileo-badge]"), button = color("[data-sileo-button]");
+    const headerEl = toastEl ? toastEl.querySelector("[data-sileo-header]") : null;
+    const titleEl = toastEl ? toastEl.querySelector("[data-sileo-title]") : null;
+    const descEl = toastEl ? toastEl.querySelector("[data-sileo-description]") : null;
+    const vp = document.querySelector("[data-sileo-viewport]");
+    const rects = [toastEl, headerEl, hasCard ? null : pill]
+      .filter(Boolean)
+      .map((el) => el.getBoundingClientRect())
+      .filter((r) => r.width > 0 && r.height > 0);
+    const left = rects.length ? Math.round(Math.min(...rects.map((r) => r.left))) : undefined;
+    const right = rects.length ? Math.round(Math.max(...rects.map((r) => r.right))) : undefined;
+    out.toast = {
+      dark: html.classList.contains("dark"),
+      fill: fill.join(","),
+      popover: popover.join(","),
+      title: title ? ratio(title, fill) : 0,
+      description: description ? ratio(description, fill) : null,
+      badge: badge ? ratio(badge, fill) : 0,
+      button: button ? ratio(button, fill) : null,
+      left,
+      right,
+      titleClipped: titleEl ? titleEl.scrollWidth > titleEl.clientWidth + 1 : false,
+      descClipped: descEl ? descEl.scrollWidth > descEl.clientWidth + 1 || descEl.scrollHeight > descEl.clientHeight + 1 : false,
+      viewportAriaLive: vp ? vp.getAttribute("aria-live") : null,
+    };
   }
   return JSON.stringify(out);
 })()`;
@@ -534,6 +587,34 @@ const DROP_FILE = `(async () => {
   return !!pill();
 })()`;
 
+// Intercept `/rpc` in the current SPA document (opened on `/en-US/login`, where
+// `PublicFooter` has not yet queried `orpc.chess.info`) and navigate client-side
+// to `/en-US` via the header brand link so `PublicFooter`'s `chess.info` query
+// fails and `QueryCache.onError` raises the real long error card toast with a
+// wrapped `[data-sileo-description]` and `"Try again"` action pill.
+const TRIGGER_QUERY_ERROR_TOAST = `(async () => {
+  const origFetch = window.fetch.bind(window);
+  window.fetch = (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes("/rpc")) {
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({ code: "INTERNAL_SERVER_ERROR", status: 500, message: "layout check" }),
+          { status: 500, headers: { "content-type": "application/json" } },
+        ),
+      );
+    }
+    return origFetch(input, init);
+  };
+  const link = document.querySelector('header a[href="/en-US"]');
+  if (link instanceof HTMLElement) link.click();
+  const desc = () => document.querySelector("[data-sileo-viewport] [data-sileo-description]");
+  for (let i = 0; i < 40 && !desc(); i++) {
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  return !!desc();
+})()`;
+
 async function measure(run: CheckRun): Promise<string[]> {
   const { base, browser, args } = run;
   // Read before the browser work starts, so a missing password fails at once.
@@ -604,24 +685,44 @@ async function measure(run: CheckRun): Promise<string[]> {
   }
   await measurePages(anonymous);
   await measureHeader(false);
-  // Toasts, light and dark at one width, each with the OS set to the other.
-  await browser.run(["set", "viewport", "1280", "800"]);
-  for (const theme of ["light", "dark"] as const) {
-    await browser.run(["set", "media", theme === "dark" ? "light" : "dark"]);
-    await browser.run(["open", `${base}/en-US`]);
-    await browser.run(["eval", `localStorage.setItem('${THEME_KEY}', '${theme}'); true`]);
-    await browser.run(["open", `${base}/en-US`]);
-    await browser.run(["wait", "footer[data-public-footer]"]);
-    await browser.run(["eval", "--stdin"], DROP_FILE);
-    await browser.run(["wait", "[data-sileo-viewport] [data-sileo-pill]"]);
-    await browser.run(["wait", "800"]);
-    failures.push(
-      ...judgeLayout(`toast ${theme}`, await browser.evalJson<Probe>(PROBE), {
-        footer: true,
-        toast: theme,
-      }),
-    );
-    console.log(`check:layout: toast ${theme} measured`);
+  // Toasts, light and dark at narrow phone and desktop widths, each with the OS set to the other.
+  for (const [tw, th] of [
+    [320, 568],
+    [1280, 800],
+  ] as const) {
+    await browser.run(["set", "viewport", String(tw), String(th)]);
+    for (const theme of ["light", "dark"] as const) {
+      await browser.run(["set", "media", theme === "dark" ? "light" : "dark"]);
+      await browser.run(["open", `${base}/en-US`]);
+      await browser.run(["eval", `localStorage.setItem('${THEME_KEY}', '${theme}'); true`]);
+      await browser.run(["open", `${base}/en-US`]);
+      await browser.run(["wait", "footer[data-public-footer]"]);
+      await browser.run(["eval", "--stdin"], DROP_FILE);
+      await browser.run(["wait", "[data-sileo-viewport] [data-sileo-pill]"]);
+      await browser.run(["wait", "800"]);
+      failures.push(
+        ...judgeLayout(`toast ${theme} ${tw}×${th}`, await browser.evalJson<Probe>(PROBE), {
+          footer: true,
+          toast: theme,
+        }),
+      );
+      console.log(`check:layout: toast ${theme} ${tw}×${th} measured`);
+      // Also exercise a promoted description-bearing card toast (wrapped body + action)
+      // at both widths and themes so card surface, description contrast and clipping run.
+      await browser.run(["open", `${base}/en-US/login`]);
+      await browser.run(["wait", 'header a[href="/en-US"]']);
+      await browser.run(["eval", "--stdin"], TRIGGER_QUERY_ERROR_TOAST);
+      await browser.run(["wait", "[data-sileo-viewport] [data-sileo-description]"]);
+      await browser.run(["wait", "800"]);
+      failures.push(
+        ...judgeLayout(`toast card ${theme} ${tw}×${th}`, await browser.evalJson<Probe>(PROBE), {
+          footer: true,
+          toast: theme,
+          toastDescription: true,
+        }),
+      );
+      console.log(`check:layout: toast card ${theme} ${tw}×${th} measured`);
+    }
   }
   return failures;
 }

@@ -3,6 +3,7 @@ import esCommon from "@cockpit-chess/locales/src/es-MX/common.json";
 import { AlertDialogContent } from "@cockpit-chess/ui/components/alert-dialog";
 import { DialogContent } from "@cockpit-chess/ui/components/dialog";
 import { SheetContent } from "@cockpit-chess/ui/components/sheet";
+import { useUiLabels } from "@cockpit-chess/ui/components/ui-labels";
 import { createInstance } from "i18next";
 import { Children, isValidElement, type ReactElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -142,4 +143,32 @@ describe("modal accessibility", () => {
     expect(out).toContain("overflow-x-hidden");
     expect(out).toContain("overscroll-contain");
   });
+});
+
+function ToastLabelsProbe({ sink }: { sink: { toast?: ReturnType<typeof useUiLabels>["toast"] } }) {
+  sink.toast = useUiLabels().toast;
+  return null;
+}
+
+it.each([
+  ["en-US", enCommon.toast],
+  ["es-MX", esCommon.toast],
+] as const)("supplies localized toast status titles for %s", async (language, expected) => {
+  const i18n = createInstance();
+  await i18n.init({
+    lng: language,
+    resources: { "en-US": { common: enCommon }, "es-MX": { common: esCommon } },
+    defaultNS: "common",
+    interpolation: { escapeValue: false },
+    react: { useSuspense: false },
+  });
+  const sink: { toast?: ReturnType<typeof useUiLabels>["toast"] } = {};
+  renderToStaticMarkup(
+    <I18nextProvider i18n={i18n}>
+      <UiLabelsBridge>
+        <ToastLabelsProbe sink={sink} />
+      </UiLabelsBridge>
+    </I18nextProvider>,
+  );
+  expect(sink.toast).toEqual(expected);
 });

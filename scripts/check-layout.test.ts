@@ -154,10 +154,20 @@ describe("judgeLayout", () => {
     );
     const inverted = judgeLayout(
       "toast dark",
-      { ...good, toast: { ...toast, fill: "242,242,242", title: 3.4, badge: 3.4, button: 3.4 } },
+      {
+        ...good,
+        toast: {
+          ...toast,
+          fill: "242,242,242",
+          title: 3.4,
+          description: 3.4,
+          badge: 3.4,
+          button: 3.4,
+        },
+      },
       { footer: false, toast: "dark" },
     );
-    assert.equal(inverted.length, 4, inverted.join("\n"));
+    assert.equal(inverted.length, 5, inverted.join("\n"));
     assert.match(inverted[0] ?? "", /filled 242,242,242, not the dark theme's popover 22,27,29/);
     assert.match(
       judgeLayout("toast light", good, { footer: false, toast: "light" }).join(""),
@@ -166,6 +176,44 @@ describe("judgeLayout", () => {
     assert.match(
       judgeLayout("toast light", { ...good, toast }, { footer: false, toast: "light" }).join(""),
       /stored light theme lost to the OS/,
+    );
+    const clippedAndOffscreen = judgeLayout(
+      "toast dark 320×568",
+      {
+        ...good,
+        vw: 320,
+        rules: [],
+        toast: {
+          ...toast,
+          left: -15,
+          right: 335,
+          titleClipped: true,
+          descClipped: true,
+          viewportAriaLive: "polite",
+        },
+      },
+      { footer: false, toast: "dark" },
+    );
+    assert.equal(clippedAndOffscreen.length, 4, clippedAndOffscreen.join("\n"));
+    assert.match(clippedAndOffscreen.join("\n"), /outside 0…320px/);
+    assert.match(clippedAndOffscreen.join("\n"), /title is horizontally clipped/);
+    assert.match(clippedAndOffscreen.join("\n"), /description is clipped/);
+    assert.match(clippedAndOffscreen.join("\n"), /aria-live is "polite", expected "off"/);
+    assert.deepEqual(
+      judgeLayout(
+        "toast card dark",
+        { ...good, toast: { ...toast, description: 16.7 } },
+        { footer: false, toast: "dark", toastDescription: true },
+      ),
+      [],
+    );
+    assert.match(
+      judgeLayout(
+        "toast card missing desc",
+        { ...good, toast: { ...toast, description: null } },
+        { footer: false, toast: "dark", toastDescription: true },
+      ).join(""),
+      /expected a description-bearing toast/,
     );
   });
 });

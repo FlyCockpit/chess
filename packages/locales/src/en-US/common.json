@@ -31,6 +31,13 @@
   },
   "loading": "Loading…",
   "somethingWentWrong": "Something went wrong",
+  "toast": {
+    "error": "Error",
+    "success": "Success",
+    "warning": "Warning",
+    "info": "Info",
+    "message": "Notice"
+  },
   "forms": {
     "range": {
       "inputLabel": "Exact value",
