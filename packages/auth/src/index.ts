@@ -70,6 +70,7 @@ import {
   refuseUnprovedUserCreation,
 } from "./user-creation-policy.js";
 import { withVerificationCallback } from "./verification-callback.js";
+import { createVerificationEmailDispatcher } from "./verification-email-delivery.js";
 
 const ssoEnabled = SSO_ENABLED;
 const forceSso = FORCE_SSO;
@@ -89,6 +90,46 @@ export const passwordPepper = createPasswordPepper({
   secret: env.BETTER_AUTH_SECRET,
   previousSecret: env.BETTER_AUTH_SECRET_PREVIOUS,
 });
+
+const verificationEmailDelivery = createVerificationEmailDispatcher(
+  async ({ userId, email, url, locale }) => {
+    if (!isEmailConfigured()) return;
+    // Better-Auth's sendVerificationEmail callback types `user` against the
+    // base shape, though runtime sign-up passes the created user with `locale`.
+    // Fall back to a Prisma lookup inside the background task when absent so
+    // neither the DB query nor SMTP I/O sits on the HTTP request path.
+    const resolvedLocale =
+      typeof locale === "string" && locale.length > 0
+        ? locale
+        : ((
+            await prisma.user.findUnique({
+              where: { id: userId },
+              select: { locale: true },
+            })
+          )?.locale ?? "en-US");
+    const { subject, html } = renderVerifyEmail({
+      // `url` points at Better-Auth's /api/auth/verify-email endpoint, which
+      // validates the token and then redirects to the `callbackURL` query
+      // param — defaulting to `/` if nobody sets one. Rewrite it here (rather
+      // than at each call site) so every verification email, whatever
+      // triggered it, lands on the web /$lang/verify-email page with either a
+      // confirmation or Better-Auth's `?error=` code.
+      // CORS_ORIGIN is the web app's origin when it is served from a
+      // different host than this API. Passing it makes the callback absolute
+      // so the emailed link lands on the app, not on the API hostname.
+      url: withVerificationCallback(url, resolvedLocale, env.CORS_ORIGIN),
+      locale: resolvedLocale,
+    });
+    await sendEmail({
+      to: email,
+      subject,
+      html,
+    });
+  },
+);
+
+export const drainVerificationEmailDeliveries = verificationEmailDelivery.drain;
+export const pendingVerificationEmailDeliveries = verificationEmailDelivery.inFlightCount;
 
 export const auth = betterAuth({
   // Global adapter transactions remain off for signup locale visibility and SMTP.
@@ -206,32 +247,13 @@ export const auth = betterAuth({
   },
   emailVerification: {
     sendVerificationEmail: async ({ user, url }) => {
-      // Better-Auth's `additionalFields` are present at runtime but the
-      // sendVerificationEmail callback's `user` is typed against the base
-      // user shape — `locale` isn't on it. Fetch the row via Prisma so the
-      // recipient's preferred locale routes through to the renderer (which
-      // falls back to en-US for any unsupported / missing value).
-      const row = await prisma.user.findUnique({
-        where: { id: user.id },
-        select: { locale: true },
-      });
-      const { subject, html } = renderVerifyEmail({
-        // `url` points at Better-Auth's /api/auth/verify-email endpoint, which
-        // validates the token and then redirects to the `callbackURL` query
-        // param — defaulting to `/` if nobody sets one. Rewrite it here (rather
-        // than at each call site) so every verification email, whatever
-        // triggered it, lands on the web /$lang/verify-email page with either a
-        // confirmation or Better-Auth's `?error=` code.
-        // CORS_ORIGIN is the web app's origin when it is served from a
-        // different host than this API. Passing it makes the callback absolute
-        // so the emailed link lands on the app, not on the API hostname.
-        url: withVerificationCallback(url, row?.locale, env.CORS_ORIGIN),
-        locale: row?.locale ?? "en-US",
-      });
-      await sendEmail({
-        to: user.email,
-        subject,
-        html,
+      // Deliver off the request path so free-address sign-ups and resend
+      // requests never expose SMTP latency as an account-existence signal.
+      verificationEmailDelivery.schedule({
+        userId: user.id,
+        email: user.email,
+        url,
+        locale: "locale" in user && typeof user.locale === "string" ? user.locale : undefined,
       });
     },
     sendOnSignUp: true,

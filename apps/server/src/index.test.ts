@@ -16,6 +16,11 @@ const state = vi.hoisted(() => ({
   runnerCreate: vi.fn(),
   runnerStop: vi.fn(async () => {}),
   addTransportDrain: vi.fn<(drain: () => Promise<void>) => void>(),
+  addPostHttpDrain: vi.fn<(drain: (budgetMs: number) => Promise<void>) => void>(),
+  drainVerificationEmailDeliveries: vi.fn<(timeoutMs?: number) => Promise<boolean>>(
+    async () => true,
+  ),
+  pendingVerificationEmailDeliveries: vi.fn(() => 0),
   websocket: undefined as { server: unknown } | undefined,
   runnerBegin: vi.fn(),
   shuttingDown: false,
@@ -43,7 +48,9 @@ vi.mock("@cockpit-chess/db", async () => {
 });
 vi.mock("@cockpit-chess/auth", () => ({
   auth: { api: { getSession: state.getSession }, handler: state.authHandler },
+  drainVerificationEmailDeliveries: state.drainVerificationEmailDeliveries,
   passwordPepper: state.passwordPepper,
+  pendingVerificationEmailDeliveries: state.pendingVerificationEmailDeliveries,
 }));
 vi.mock("@cockpit-chess/auth/account-deletion", () => ({ isOwnerActive: async () => true }));
 vi.mock("@cockpit-chess/auth/password-pepper-store", () => ({
@@ -90,6 +97,8 @@ vi.mock("./lifecycle.js", () => ({
   createServerLifecycle: () => ({
     start: async (listen: () => unknown) => listen(),
     addTransportDrain: state.addTransportDrain,
+    addPostHttpDrain: state.addPostHttpDrain,
+    trackRequest: <T>(run: () => T | Promise<T>) => run(),
     isShuttingDown: () => state.shuttingDown,
   }),
 }));
@@ -173,6 +182,7 @@ releasePepperSync();
 await startup;
 const runnerCreateCalls = [...state.runnerCreate.mock.calls];
 const transportDrains = [...state.addTransportDrain.mock.calls];
+const postHttpDrains = [...state.addPostHttpDrain.mock.calls];
 
 function request(path: string, init?: RequestInit) {
   if (!state.fetch) throw new Error("App fetch was not captured");
@@ -603,4 +613,24 @@ it("blocks the HTTP admin password-reset surface before the handler or password 
   expect(await response.json()).toMatchObject({ error: "USE_ORPC_USER_MANAGEMENT" });
   expect(state.authHandler).not.toHaveBeenCalled();
   expect(state.withPasswordWriteLock).not.toHaveBeenCalled();
+});
+
+it("registers verification email drain on post-HTTP shutdown and logs sanitized incomplete warnings", async () => {
+  expect(postHttpDrains).toHaveLength(1);
+  const drainHook = postHttpDrains[0]?.[0];
+  expect(drainHook).toBeTypeOf("function");
+
+  state.drainVerificationEmailDeliveries.mockResolvedValueOnce(false);
+  state.pendingVerificationEmailDeliveries.mockReturnValueOnce(2);
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    await drainHook?.(1_500);
+    expect(state.drainVerificationEmailDeliveries).toHaveBeenCalledWith(1_500);
+    expect(warn).toHaveBeenCalledOnce();
+    const message = String(warn.mock.calls[0]?.[0]);
+    expect(message).toContain("1500ms");
+    expect(message).toContain("2 in flight");
+  } finally {
+    warn.mockRestore();
+  }
 });

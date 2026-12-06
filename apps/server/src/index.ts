@@ -10,7 +10,13 @@ import {
 } from "@cockpit-chess/api/context";
 import { retryableBusyInterceptor } from "@cockpit-chess/api/lib/owner-busy";
 import { appRouter } from "@cockpit-chess/api/routers/index";
-import { auth, passwordPepper, type Session } from "@cockpit-chess/auth";
+import {
+  auth,
+  drainVerificationEmailDeliveries,
+  passwordPepper,
+  pendingVerificationEmailDeliveries,
+  type Session,
+} from "@cockpit-chess/auth";
 import { isOwnerActive } from "@cockpit-chess/auth/account-deletion";
 import { withDeviceRedemptionLock } from "@cockpit-chess/auth/device-redemption-lock";
 import { syncPasswordPepper } from "@cockpit-chess/auth/password-pepper-store";
@@ -531,6 +537,14 @@ if (env.NODE_ENV === "production") {
 // Every runner connect, action and heartbeat rechecks durable account authority.
 const runnerWebSocket = createRunnerWebSocketRuntime({ isOwnerActive });
 lifecycle.addTransportDrain(() => runnerWebSocket.stop());
+lifecycle.addPostHttpDrain(async (budgetMs) => {
+  const drained = await drainVerificationEmailDeliveries(budgetMs);
+  if (!drained) {
+    console.warn(
+      `[server] Verification email drain incomplete after ${budgetMs}ms (${pendingVerificationEmailDeliveries()} in flight)`,
+    );
+  }
+});
 mountRunnerWsRoutes(app, {
   runtime: runnerWebSocket.runtime,
   ipBudget: createRateLimiterMiddleware(runnerWsConnectIpLimiter, {
@@ -720,7 +734,7 @@ await syncPasswordPepper(prisma, passwordPepper);
 await lifecycle.start((onListening) =>
   serve(
     {
-      fetch: app.fetch,
+      fetch: (request, envInfo) => lifecycle.trackRequest(() => app.fetch(request, envInfo)),
       websocket: { server: runnerWebSocket.server },
       port: env.SERVER_PORT ?? env.PORT ?? 3000,
       // Node's default keepAliveTimeout (5s) is shorter than the idle-reuse window of

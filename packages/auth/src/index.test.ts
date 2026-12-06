@@ -180,7 +180,11 @@ const prismaStub = vi.hoisted(() => {
 });
 vi.mock("@cockpit-chess/db", () => ({ default: prismaStub }));
 vi.mock("@cockpit-chess/env/shared", () => ({ env: { DATABASE_POOL_MAX: 10 } }));
-const envState = vi.hoisted(() => ({ signupEnabled: true, adminEmails: new Set<string>() }));
+const envState = vi.hoisted(() => ({
+  signupEnabled: true,
+  adminEmails: new Set<string>(),
+  emailConfigured: false,
+}));
 vi.mock("@cockpit-chess/env/server", () => ({
   ADMIN_EMAILS: envState.adminEmails,
   FORCE_SSO: false,
@@ -195,15 +199,18 @@ vi.mock("@cockpit-chess/env/server", () => ({
   },
 }));
 vi.mock("@cockpit-chess/mailer", () => ({
-  isEmailConfigured: () => false,
+  isEmailConfigured: () => envState.emailConfigured,
   renderResetPassword: vi.fn(() => ({ subject: "Reset", html: "<p>reset</p>" })),
   renderTwoFactorOtp: vi.fn(),
-  renderVerifyEmail: vi.fn(),
+  renderVerifyEmail: vi.fn(({ url, locale }: { url: string; locale: string }) => ({
+    subject: `Verify (${locale})`,
+    html: `<a href="${url}">verify</a>`,
+  })),
   sendEmail: vi.fn(),
 }));
 
 const revocationDb = prismaStub;
-const { passwordPepper } = await import("./index");
+const { drainVerificationEmailDeliveries, passwordPepper } = await import("./index");
 const { sendEmail } = await import("@cockpit-chess/mailer");
 const { withPasswordWriteLock } = await import("./password-write-lock");
 
@@ -256,6 +263,14 @@ type CapturedOptions = {
       url: string;
       token: string;
     }) => Promise<void>;
+  };
+  emailVerification?: {
+    sendVerificationEmail?: (data: {
+      user: { id: string; email: string; locale?: string | null };
+      url: string;
+    }) => Promise<void>;
+    sendOnSignUp?: boolean;
+    sendOnSignIn?: boolean;
   };
   user?: Record<string, unknown>;
   advanced?: { ipAddress?: { disableIpTracking?: boolean } };
@@ -491,6 +506,90 @@ describe("Better-Auth config", () => {
     }
   });
 
+  it("delivers verification email off the request path without waiting on SMTP", async () => {
+    envState.emailConfigured = true;
+    vi.mocked(sendEmail).mockReset();
+    let releaseSend!: () => void;
+    const sendBlocked = new Promise<void>((resolve) => {
+      releaseSend = resolve;
+    });
+    let sendStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      sendStarted = resolve;
+    });
+    vi.mocked(sendEmail).mockImplementationOnce(async () => {
+      sendStarted();
+      await sendBlocked;
+    });
+    try {
+      const result = await options.emailVerification?.sendVerificationEmail?.({
+        user: { id: "u-bg", email: "free@example.test", locale: "es-MX" },
+        url: "https://app.example.test/api/auth/verify-email?token=verify-tok&callbackURL=%2F",
+      });
+      // Request path returns before SMTP even starts or finishes.
+      expect(result).toBeUndefined();
+      await started;
+      expect(sendEmail).toHaveBeenCalledOnce();
+      expect(sendEmail).toHaveBeenCalledWith(
+        expect.objectContaining({
+          to: "free@example.test",
+          subject: "Verify (es-MX)",
+        }),
+      );
+      releaseSend();
+      await expect(drainVerificationEmailDeliveries(1_000)).resolves.toBe(true);
+    } finally {
+      releaseSend();
+      await drainVerificationEmailDeliveries(1_000);
+      envState.emailConfigured = false;
+      vi.mocked(sendEmail).mockReset();
+    }
+  });
+
+  it("skips verification delivery cleanly when SMTP is unconfigured", async () => {
+    envState.emailConfigured = false;
+    vi.mocked(sendEmail).mockReset();
+    const lookup = vi.spyOn(prismaStub.user, "findUnique");
+    try {
+      await options.emailVerification?.sendVerificationEmail?.({
+        user: { id: "u-no-smtp", email: "nosmtp@example.test" },
+        url: "https://app.example.test/api/auth/verify-email?token=tok",
+      });
+      await expect(drainVerificationEmailDeliveries(1_000)).resolves.toBe(true);
+      expect(sendEmail).not.toHaveBeenCalled();
+      expect(lookup).not.toHaveBeenCalled();
+    } finally {
+      lookup.mockRestore();
+    }
+  });
+
+  it("catches background verification delivery errors without leaking recipient or token", async () => {
+    envState.emailConfigured = true;
+    vi.mocked(sendEmail).mockReset();
+    vi.mocked(sendEmail).mockRejectedValueOnce(
+      new Error("SMTP refused secret@example.test tok-secret-999"),
+    );
+    const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await expect(
+        options.emailVerification?.sendVerificationEmail?.({
+          user: { id: "u-err", email: "secret@example.test", locale: "en-US" },
+          url: "https://app.example.test/api/auth/verify-email?token=tok-secret-999",
+        }),
+      ).resolves.toBeUndefined();
+      await expect(drainVerificationEmailDeliveries(1_000)).resolves.toBe(true);
+      expect(errorLog).toHaveBeenCalledOnce();
+      const logged = errorLog.mock.calls.flat().join(" ");
+      expect(logged).toContain("Error");
+      expect(logged).not.toContain("secret@example.test");
+      expect(logged).not.toContain("tok-secret-999");
+    } finally {
+      errorLog.mockRestore();
+      envState.emailConfigured = false;
+      vi.mocked(sendEmail).mockReset();
+    }
+  });
+
   // A link the admin was shown is spendable only while the invite is pending
   // (password-reset-links.ts `isResetLinkRedeemable`).
   it("refuses a shown reset link for an active account before Better-Auth spends it", async () => {
@@ -703,6 +802,7 @@ it("uses the pepper password hooks", () => {
 // hence the roomier timeouts below.
 async function realAuth({
   verificationDeliveryFails = false,
+  useProductionVerificationDelivery = false,
   withTwoFactor = false,
   fenceResetProofWrites = false,
 } = {}) {
@@ -775,7 +875,9 @@ async function realAuth({
     },
     user: options.user,
     emailAndPassword: { ...options.emailAndPassword, enabled: true },
-    emailVerification: { sendOnSignUp: true, sendOnSignIn: true, sendVerificationEmail },
+    emailVerification: useProductionVerificationDelivery
+      ? options.emailVerification
+      : { sendOnSignUp: true, sendOnSignIn: true, sendVerificationEmail },
     hooks: {
       before: createAuthMiddleware(before as Parameters<typeof createAuthMiddleware>[0]),
       after: createAuthMiddleware(after as Parameters<typeof createAuthMiddleware>[0]),
@@ -2479,4 +2581,98 @@ describe("cookie cache renewal on Better Auth writes (real pinned handler)", () 
     expect(response.headers.getSetCookie()).toEqual([]);
     expect(await response.text()).not.toContain("private db details");
   });
+});
+
+describe("real-handler verification email off-path delivery", () => {
+  it("completes /sign-up/email and /send-verification-email without awaiting blocked locale lookup or SMTP", async () => {
+    envState.signupEnabled = true;
+    envState.emailConfigured = true;
+    vi.mocked(sendEmail).mockReset();
+    let releaseLookup!: (value: { locale: string }) => void;
+    let lookupStarted!: () => void;
+    const lookupStartedPromise = new Promise<void>((resolve) => {
+      lookupStarted = resolve;
+    });
+    const lookupBlocked = new Promise<{ locale: string }>((resolve) => {
+      releaseLookup = resolve;
+    });
+    const lookupSpy = vi.spyOn(prismaStub.user, "findUnique").mockImplementation((async () => {
+      lookupStarted();
+      return await lookupBlocked;
+    }) as never);
+
+    let cleanedUp = false;
+    const smtpReleases: Array<() => void> = [];
+    const smtpStarted: Array<() => void> = [];
+    const firstSmtpStarted = new Promise<void>((resolve) => {
+      smtpStarted.push(resolve);
+    });
+    const secondSmtpStarted = new Promise<void>((resolve) => {
+      smtpStarted.push(resolve);
+    });
+    vi.mocked(sendEmail).mockImplementation(async () => {
+      if (cleanedUp) return;
+      const idx = smtpReleases.length;
+      const blocked = new Promise<void>((resolve) => {
+        smtpReleases.push(resolve);
+      });
+      smtpStarted[idx]?.();
+      await blocked;
+    });
+
+    try {
+      const { instance, db, signUp } = await realAuth({
+        useProductionVerificationDelivery: true,
+      });
+
+      // Sign-up returns HTTP 200 while SMTP is still blocked.
+      const signUpResult = await signUp("offpath@example.test");
+      expect(signUpResult.status).toBe(200);
+      await firstSmtpStarted;
+      expect(sendEmail).toHaveBeenCalledTimes(1);
+
+      // Strip stored locale from the in-memory row so resend must perform
+      // the Prisma fallback lookup inside the background task.
+      const created = db.user?.find((u) => u.email === "offpath@example.test");
+      expect(created).toBeDefined();
+      delete created?.locale;
+
+      // Resend returns HTTP 200 while BOTH Prisma locale lookup and SMTP are blocked.
+      const resendRes = await instance.handler(
+        new Request("https://app.example.test/api/auth/send-verification-email", {
+          method: "POST",
+          headers: { "content-type": "application/json", origin: "https://app.example.test" },
+          body: JSON.stringify({ email: "offpath@example.test" }),
+        }),
+      );
+      expect(resendRes.status).toBe(200);
+      await lookupStartedPromise;
+      expect(lookupSpy).toHaveBeenCalledOnce();
+      expect(sendEmail).toHaveBeenCalledTimes(1);
+
+      // Unblock locale lookup -> resend advances to SMTP with resolved es-MX subject.
+      releaseLookup({ locale: "es-MX" });
+      await secondSmtpStarted;
+      expect(sendEmail).toHaveBeenCalledTimes(2);
+      expect(sendEmail).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          to: "offpath@example.test",
+          subject: "Verify (es-MX)",
+        }),
+      );
+
+      // Release both blocked SMTP sends and drain cleanly.
+      for (const release of smtpReleases) release();
+      await expect(drainVerificationEmailDeliveries(1_000)).resolves.toBe(true);
+    } finally {
+      cleanedUp = true;
+      for (const release of smtpReleases) release();
+      releaseLookup({ locale: "en-US" });
+      await drainVerificationEmailDeliveries(1_000);
+      lookupSpy.mockRestore();
+      vi.mocked(sendEmail).mockReset();
+      envState.emailConfigured = false;
+      envState.signupEnabled = false;
+    }
+  }, 15_000);
 });

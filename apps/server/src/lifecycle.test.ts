@@ -36,7 +36,9 @@ vi.mock("worker/runtime", () => ({
 }));
 const listeners = new Map<string, (...args: unknown[]) => void>();
 beforeEach(() => {
-  vi.useFakeTimers();
+  vi.useFakeTimers({
+    toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "performance"],
+  });
   vi.resetModules();
   vi.resetAllMocks();
   listeners.clear();
@@ -322,4 +324,177 @@ it("all explicit ready replies include the baked commit and listener callback", 
   expect(replies.every((reply) => reply.includes("commit"))).toBe(true);
   expect(source).toContain("const commit = readBuildCommit()");
   expect(source).toContain("onListening();");
+});
+
+it("runs post-HTTP drains after a delayed HTTP request finishes scheduling work and before disconnecting Postgres", async () => {
+  state.mode = "external";
+  const { createServerLifecycle } = await import("./lifecycle");
+  const lifecycle = createServerLifecycle();
+  let finishHttpClose: (() => void) | undefined;
+  let scheduledDuringHttp = false;
+  let receivedBudget: number | undefined;
+  lifecycle.addPostHttpDrain(async (budgetMs) => {
+    receivedBudget = budgetMs;
+    expect(scheduledDuringHttp).toBe(true);
+    state.events.push("post-http-drain");
+  });
+  const close = vi.fn((cb: () => void) => {
+    finishHttpClose = () => {
+      scheduledDuringHttp = true;
+      state.events.push("late-request-scheduled");
+      state.events.push("http-closed");
+      cb();
+    };
+  });
+  await lifecycle.start(() => ({ close, closeIdleConnections: vi.fn() }));
+  listeners.get("SIGTERM")?.();
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect(close).toHaveBeenCalledOnce();
+  // Post-HTTP drain must not start while the active HTTP request is still running.
+  expect(state.events).not.toContain("post-http-drain");
+  expect(state.disconnectDb).not.toHaveBeenCalled();
+
+  await vi.advanceTimersByTimeAsync(2_000);
+  finishHttpClose?.();
+  await vi.waitFor(() => expect(state.disconnectDb).toHaveBeenCalledOnce());
+  expect(receivedBudget).toBe(5_000);
+  const lateIdx = state.events.indexOf("late-request-scheduled");
+  const httpIdx = state.events.indexOf("http-closed");
+  const drainIdx = state.events.indexOf("post-http-drain");
+  const dbIdx = state.events.indexOf("db-disconnect");
+  expect(lateIdx).toBeGreaterThan(-1);
+  expect(httpIdx).toBeGreaterThan(lateIdx);
+  expect(drainIdx).toBeGreaterThan(httpIdx);
+  expect(dbIdx).toBeGreaterThan(drainIdx);
+  expect(process.exit).toHaveBeenCalledWith(0);
+});
+
+it("refuses shared teardown and exits 1 when HTTP close times out with active requests", async () => {
+  state.mode = "external";
+  const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const { createServerLifecycle } = await import("./lifecycle");
+    const lifecycle = createServerLifecycle();
+    lifecycle.addPostHttpDrain(async () => {
+      state.events.push("post-http-drain");
+    });
+    // close() never invokes its callback (wedged HTTP request).
+    const close = vi.fn();
+    await lifecycle.start(() => ({ close, closeIdleConnections: vi.fn() }));
+    listeners.get("SIGTERM")?.();
+    await vi.advanceTimersByTimeAsync(5_000 + 10_000);
+    await vi.waitFor(() => expect(process.exit).toHaveBeenCalledWith(1));
+    expect(state.events).not.toContain("post-http-drain");
+    expect(state.disconnectDb).not.toHaveBeenCalled();
+    expect(state.disconnectRedis).not.toHaveBeenCalled();
+    expect(errorLog).toHaveBeenCalledWith(expect.stringContaining("HTTP server close timed out"));
+  } finally {
+    errorLog.mockRestore();
+  }
+});
+
+it("waits for tracked async handlers after client disconnect closes sockets before running post-HTTP drains", async () => {
+  state.mode = "external";
+  const { createServerLifecycle } = await import("./lifecycle");
+  const lifecycle = createServerLifecycle();
+  let finishHandler!: () => void;
+  let scheduledByHandler = false;
+  lifecycle.addPostHttpDrain(async () => {
+    expect(scheduledByHandler).toBe(true);
+    state.events.push("post-http-drain");
+  });
+  // Client disconnected early: server.close() resolves immediately while handler is still running.
+  const close = vi.fn((cb: () => void) => {
+    state.events.push("sockets-closed");
+    cb();
+  });
+  await lifecycle.start(() => ({ close, closeIdleConnections: vi.fn() }));
+  const inFlight = lifecycle.trackRequest(
+    () =>
+      new Promise<void>((resolve) => {
+        finishHandler = () => {
+          scheduledByHandler = true;
+          state.events.push("handler-scheduled");
+          resolve();
+        };
+      }),
+  );
+  listeners.get("SIGTERM")?.();
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect(state.events).toContain("sockets-closed");
+  expect(state.events).not.toContain("post-http-drain");
+  expect(state.disconnectDb).not.toHaveBeenCalled();
+
+  await vi.advanceTimersByTimeAsync(2_000);
+  finishHandler();
+  await inFlight;
+  await vi.waitFor(() => expect(state.disconnectDb).toHaveBeenCalledOnce());
+  const closedIdx = state.events.indexOf("sockets-closed");
+  const handlerIdx = state.events.indexOf("handler-scheduled");
+  const drainIdx = state.events.indexOf("post-http-drain");
+  const dbIdx = state.events.indexOf("db-disconnect");
+  expect(handlerIdx).toBeGreaterThan(closedIdx);
+  expect(drainIdx).toBeGreaterThan(handlerIdx);
+  expect(dbIdx).toBeGreaterThan(drainIdx);
+  expect(process.exit).toHaveBeenCalledWith(0);
+});
+
+it("exits 1 without disconnecting Postgres if a tracked handler outlives the HTTP drain budget", async () => {
+  state.mode = "external";
+  const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const { createServerLifecycle } = await import("./lifecycle");
+    const lifecycle = createServerLifecycle();
+    lifecycle.addPostHttpDrain(async () => {
+      state.events.push("post-http-drain");
+    });
+    const close = vi.fn((cb: () => void) => cb());
+    await lifecycle.start(() => ({ close, closeIdleConnections: vi.fn() }));
+    // Handler never settles even after server.close() completes.
+    void lifecycle.trackRequest(() => new Promise<void>(() => {}));
+    listeners.get("SIGTERM")?.();
+    await vi.advanceTimersByTimeAsync(5_000 + 10_000);
+    await vi.waitFor(() => expect(process.exit).toHaveBeenCalledWith(1));
+    expect(state.events).not.toContain("post-http-drain");
+    expect(state.disconnectDb).not.toHaveBeenCalled();
+    expect(errorLog).toHaveBeenCalledWith(
+      expect.stringContaining("Active HTTP handlers did not settle"),
+    );
+  } finally {
+    errorLog.mockRestore();
+  }
+});
+
+it("allocates post-HTTP drain from the remaining shared shutdown budget before the 25s watchdog", async () => {
+  state.mode = "external";
+  const { createServerLifecycle } = await import("./lifecycle");
+  const lifecycle = createServerLifecycle();
+  let finishTransport: (() => void) | undefined;
+  let finishHttp: (() => void) | undefined;
+  let receivedBudget: number | undefined;
+  lifecycle.addTransportDrain(
+    () =>
+      new Promise<void>((resolve) => {
+        finishTransport = resolve;
+      }),
+  );
+  lifecycle.addPostHttpDrain(async (budgetMs) => {
+    receivedBudget = budgetMs;
+  });
+  const close = vi.fn((cb: () => void) => {
+    finishHttp = cb;
+  });
+  await lifecycle.start(() => ({ close, closeIdleConnections: vi.fn() }));
+  listeners.get("SIGTERM")?.();
+  // Transport takes 9s, proxy takes 5s, HTTP close takes 7s -> 21s elapsed, 2s left of 23s drain budget.
+  await vi.advanceTimersByTimeAsync(9_000);
+  finishTransport?.();
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect(close).toHaveBeenCalledOnce();
+  await vi.advanceTimersByTimeAsync(7_000);
+  finishHttp?.();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(process.exit).toHaveBeenCalledWith(0);
+  expect(receivedBudget).toBe(2_000);
+  expect(state.disconnectDb).toHaveBeenCalledOnce();
 });
