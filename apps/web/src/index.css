@@ -878,7 +878,7 @@
 }
 .cc-scrubber {
   width: 100%;
-  accent-color: var(--cc-accent);
+  accent-color: var(--cc-accent-text);
   height: 1.375rem;
   cursor: pointer;
 }
@@ -1473,7 +1473,7 @@
   width: 1.25rem;
   height: 1.25rem;
   min-height: 1.25rem;
-  accent-color: var(--cc-accent);
+  accent-color: var(--cc-accent-text);
 }
 .cc-engine-summary {
   padding: 0.875rem;
@@ -1764,7 +1764,7 @@
 .cc-choice input[type="checkbox"] {
   inline-size: 1.25rem;
   block-size: 1.25rem;
-  accent-color: var(--cc-accent);
+  accent-color: var(--cc-accent-text);
 }
 /* The share graphic's download, with its option beside it (wraps under on a phone). */
 .cc-share-actions {
@@ -1784,7 +1784,7 @@
 .cc-share-actions input[type="checkbox"] {
   inline-size: 1.25rem;
   block-size: 1.25rem;
-  accent-color: var(--cc-accent);
+  accent-color: var(--cc-accent-text);
 }
 .cc-create-footer {
   display: flex;

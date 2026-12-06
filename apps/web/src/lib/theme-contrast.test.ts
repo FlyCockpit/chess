@@ -207,6 +207,24 @@ describe("theme contrast (WCAG AA)", () => {
       expect(source).not.toMatch(/(?<![\w-])text-primary(?![\w-])/);
   });
 
+  it("paints native inputs with --cc-accent-text (--primary-ink), never the light mint --cc-accent", () => {
+    const arena = readFileSync(resolve(import.meta.dirname, "../index.css"), "utf8");
+    const decls: string[] = [];
+    postcss.parse(arena).walkDecls("accent-color", (decl) => {
+      decls.push(decl.value);
+    });
+    expect(decls.length).toBeGreaterThanOrEqual(4);
+    for (const value of decls) {
+      expect(value).toBe("var(--cc-accent-text)");
+    }
+    // The browser picks a white checkmark on dark accents (light mode) and a
+    // dark checkmark on light accents (dark mode); both clear WCAG AA.
+    expect(contrast([1, 1, 1], token(":root", "cc-accent-text"))).toBeGreaterThanOrEqual(4.5);
+    expect(contrast([0, 0, 0], token(".dark", "cc-accent-text"))).toBeGreaterThanOrEqual(4.5);
+    // Discriminate against the old light mint --cc-accent on light surfaces.
+    expect(contrast(token(":root", "cc-accent"), token(":root", "cc-raised"))).toBeLessThan(3);
+  });
+
   it.each([
     "switch.tsx",
     "checkbox.tsx",

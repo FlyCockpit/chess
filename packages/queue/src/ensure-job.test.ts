@@ -184,9 +184,8 @@ describe("ensureRunnableJob", () => {
     removed.retry.mockRejectedValue(new Error("missing key"));
     const added = retainedJob("failed");
     const queue = {
-      // The previous implementation exhausted its three retry attempts, then
-      // returned this add result without checking whether BullMQ deduplicated
-      // it against another retained terminal job.
+      // Exhaust all three retry attempts so the final add() returns a
+      // deduplicated retained terminal job that must still be classified.
       getJob: vi
         .fn()
         .mockResolvedValueOnce(removed)

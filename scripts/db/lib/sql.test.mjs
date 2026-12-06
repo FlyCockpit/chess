@@ -1104,7 +1104,7 @@ describe("splitForContract", () => {
     assert.match(out.refusals[0], /All of these migrations can ship in one PR/);
   });
 
-  test("kept-only blocks are dropped with the C4-3 note; mixed asks only for the new label", () => {
+  test("kept-only blocks are dropped with the kept-label note; mixed asks only for the new label", () => {
     const kept = catalogFromSql(
       ENUM_BASE.replace("DEFAULT 'B'", "DEFAULT 'C'").replace("ARRAY['B', 'C']", "ARRAY['C']"),
     );

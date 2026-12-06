@@ -2696,7 +2696,7 @@ export function classifyEnumRebuild(block, catalog, allowedKept) {
   return { kind: "new", removed, newRemoved: removed, added };
 }
 
-/** The C4-3 note for a kept label filtered out of a diff. */
+/** Note explaining why a kept enum label was filtered out of a diff. */
 export function keptLabelNote(enumName, label) {
   return `${enumName}.${label} is kept unused in databases where something used the column when its deletion ran; it is harmless and is never offered to the app.`;
 }

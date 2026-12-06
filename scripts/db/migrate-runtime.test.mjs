@@ -190,7 +190,7 @@ async function runtime(db, { deploy, ...options } = {}) {
         return { code: 0 };
       },
       // BACKUP_ENABLED=true by default: a present hook that dumps nothing (a
-      // missing hook now refuses the migration).
+      // missing hook refuses the migration).
       backupHook: noopBackupHook(),
       connectRetryMs: 0,
       pollMs: 5,

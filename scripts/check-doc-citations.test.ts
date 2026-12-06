@@ -54,9 +54,8 @@ test("a source without a section sign has no citations", () => {
   assert.deepEqual(findCitations("see docs/deployment.md URL routing").found, []);
 });
 
-// Quadratic before the lookbehind: every position in the run restarted the
-// greedy path scan (about 3e9 steps here, over ten seconds; a synchronous
-// regex cannot be interrupted by a test timeout). Linear now: milliseconds.
+// The lookbehind keeps long runs of path characters linear (milliseconds);
+// without it, every position restarts the greedy path scan (~3e9 steps, >10 s).
 test("a long run of path characters is scanned in linear time", () => {
   const blob = "a/".repeat(40_000);
   const started = performance.now();

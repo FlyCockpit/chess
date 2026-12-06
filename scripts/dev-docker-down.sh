@@ -35,7 +35,7 @@ dev_docker_export_volume_root_for_port "$ROOT_DIR" "$PORT"
 $COMPOSE -f docker-compose.agent.yml --profile dev --profile prod \
   down -v --remove-orphans
 
-# node_modules now live in a gitignored bind dir, not a Docker named volume,
+# node_modules live in a gitignored bind dir rather than a Docker named volume,
 # so `down -v` does not touch them — remove them explicitly for a clean slate.
 rm -rf "$AGENT_VOLUME_ROOT"
 
