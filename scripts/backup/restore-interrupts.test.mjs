@@ -5,7 +5,40 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { fixture, interruptAt, interruptRestore, restore } from "./restore-fixture.mjs";
+import { fixture, interruptAt, interruptRestore, restore, runRestore } from "./restore-fixture.mjs";
+
+test("the status wait is one total budget: a hanging query is killed at the deadline, a later one gets only what is left, and a killed query's descendants cannot hold it open", () => {
+  for (const [xact, queries] of [
+    // A client stalled on a dead connection is killed at the deadline.
+    ["hang", (n) => n === 1],
+    // "in progress" for 1.2 s, then a query that hangs: killed at the 2 s
+    // deadline, not 2 s after it started (3.2 s or more). This is the real
+    // process boundary for the budget restore hands each later query.
+    ["in-progress-then-hang", (n) => n > 1],
+    // The killed client left a 9 s child holding its stdout/stderr.
+    ["hang-with-descendant", (n) => n === 1],
+  ]) {
+    const started = Date.now();
+    const result = runRestore({ mode: "exit:7", xact });
+    assert.equal(result.status, 1, `${xact}:\n${result.output}`);
+    assert.match(
+      result.output,
+      /the server reports the restore transaction as unavailable \(the status query failed\)/,
+      xact,
+    );
+    assert.ok(queries(result.xactQueries.length), `${xact}: ${result.xactQueries.length} queries`);
+    assert.match(result.output, /is uncertain/, xact);
+    assert.doesNotMatch(result.output, /rolled back|is unchanged/, xact);
+    // It waited out the 2 s budget (which starts after this spawn)...
+    const waited = result.ended - started;
+    assert.ok(waited >= 2_000, `${xact}: gave up after ${waited} ms`);
+    // ...and stopped at it: from the first status query to the restore's
+    // exit, the 2 s budget plus reporting, never another full budget, the
+    // 9 s child or the harness's 10 s kill.
+    const took = result.ended - result.xactStart;
+    assert.ok(took < 3_000, `${xact}: the status wait and exit took ${took} ms`);
+  }
+});
 
 test("a signal while the restore transaction is open, before COMMIT was sent, is rolled back and says so: exit 4", async () => {
   for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) {

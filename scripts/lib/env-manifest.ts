@@ -551,6 +551,17 @@ export const ENV_VARS: EnvVar[] = [
   },
 
   {
+    key: "RESTORE_XACT_STATUS_WAIT_MS",
+    hidden: true,
+    group: "runtime",
+    source: "default",
+    inSchema: false,
+    comment: [
+      "Test-only cap (<= 15000 ms) on restore.mjs pg_xact_status polling; never operator configuration.",
+    ],
+  },
+
+  {
     key: "BACKUP_TEST_VERBOSE",
     hidden: true,
     group: "runtime",

@@ -7,6 +7,7 @@
  *   node lib.mjs pg-env   → prints NAME=value\0 pairs for libpq, parsed from
  *                           DATABASE_URL, so the password never reaches argv.
  */
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
 // Prisma Migrate's advisory-lock key and the migration runner's lock key have
@@ -19,6 +20,35 @@ export {
 export const RESTORE_LOCK_KEY = 1381192786;
 
 export class UsageError extends Error {}
+
+/**
+ * Poll PostgreSQL's `pg_xact_status()` for an unconfirmed restore transaction
+ * within one shared total budget (`waitMs`). Each query and inter-query pause
+ * receives only what remains of the deadline.
+ *
+ * @param {string | null} xid digits only (parsed from the restore session's output)
+ * @param {(sql: string, timeoutMs: number) => Promise<string>} query
+ * @param {{ waitMs: number, now?: () => number, sleep?: (ms: number) => Promise<void> }} options
+ * @returns {Promise<string>} committed | aborted | still in progress | unknown | unavailable
+ */
+export async function pollXactStatus(xid, query, { waitMs, now = Date.now, sleep = delay }) {
+  if (!xid || !/^\d+$/.test(xid)) return "unknown";
+  const deadline = now() + waitMs;
+  for (;;) {
+    // Every query and pause gets only what is left of the wait.
+    const left = deadline - now();
+    if (left <= 0) return "still in progress";
+    let status;
+    try {
+      status = await query(`SELECT coalesce(pg_xact_status('${xid}'::xid8), 'unknown')`, left);
+    } catch {
+      return "unavailable (the status query failed)";
+    }
+    if (status === "committed" || status === "aborted") return status;
+    if (status !== "in progress") return "unknown";
+    await sleep(Math.min(250, Math.max(0, deadline - now())));
+  }
+}
 
 /**
  * libpq environment for a postgres:// URL. Only libpq-understood parameters are

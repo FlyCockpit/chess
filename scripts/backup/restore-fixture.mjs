@@ -63,9 +63,17 @@ export function fixtureArchive(body, registerHead = EMPTY_REGISTER_HEAD) {
  * whose COMMIT failed). Every mode that reads COMMIT first prints the
  * transaction id line (xid 777) that restore asks for right after BEGIN.
  * RESTORE_FIXTURE_XACT is what pg_xact_status('777') returns: committed,
- * aborted, unknown (the default), fail (the query fails), or
- * in-progress-then-aborted ("in progress" twice, then "aborted"). Every
- * status query appends a line to <receipt>.xact.
+ * aborted, unknown (the default), fail (the query fails),
+ * in-progress-then-aborted ("in progress" twice, then "aborted"), hang (no
+ * answer for 20 s), hang-with-descendant (it also leaves a 9 s child
+ * holding its output pipes) or in-progress-then-hang ("in progress" for
+ * 1.2 s after the first status query, then hang). The wait's arithmetic
+ * (what each query and pause gets of the budget) is pollXactStatus's, tested
+ * with a fake clock in lib.test.mjs; these modes prove the real process
+ * boundary, including that restore hands a later query only what is left.
+ * Every status query appends a line to <receipt>.xact; the first writes its
+ * start time to <receipt>.xact-start. RESTORE_XACT_STATUS_WAIT_MS shortens the
+ * restore's 15 s status wait to 2 s for these.
  */
 export function fixture() {
   const dir = mkdtempSync(join(tmpdir(), "backup-restore-cli-test-"));
@@ -142,10 +150,23 @@ if (queryIndex !== -1) {
   if (sql.includes("pg_xact_status")) {
     const log = process.env.RESTORE_FIXTURE_RECEIPT + ".xact";
     fs.appendFileSync(log, sql + "\\n");
+    const startFile = process.env.RESTORE_FIXTURE_RECEIPT + ".xact-start";
+    if (!fs.existsSync(startFile)) fs.writeFileSync(startFile, String(Date.now()));
+    const started = Number(fs.readFileSync(startFile, "utf8"));
     const xact = process.env.RESTORE_FIXTURE_XACT ?? "unknown";
     if (xact === "fail") process.exit(2);
-    const asked = fs.readFileSync(log, "utf8").trim().split("\\n").length;
-    console.log(xact === "in-progress-then-aborted" ? (asked <= 2 ? "in progress" : "aborted") : xact);
+    // Bounded beyond the harness's 10 s kill, so a regression that never kills
+    // this query cannot leave it behind for good.
+    const hang = () => setTimeout(() => process.exit(0), 20000);
+    if (xact === "hang-with-descendant") require("node:child_process").spawn("sleep", ["9"], { stdio: "inherit" });
+    if (xact === "hang" || xact === "hang-with-descendant") hang();
+    else if (xact === "in-progress-then-hang") {
+      if (Date.now() - started < 1200) console.log("in progress");
+      else hang();
+    } else {
+      const asked = fs.readFileSync(log, "utf8").trim().split("\\n").length;
+      console.log(xact === "in-progress-then-aborted" ? (asked <= 2 ? "in progress" : "aborted") : xact);
+    }
   } else if (mode === "hang-summary" && sql.includes("_prisma_migrations") && fs.existsSync(process.env.RESTORE_FIXTURE_RECEIPT)) {
     fs.writeFileSync(process.env.RESTORE_FIXTURE_RECEIPT + ".summary", "summary started");
     setInterval(() => {}, 1000);
@@ -243,12 +264,20 @@ if (queryIndex !== -1) {
     RESTORE_FIXTURE_RECEIPT: receipt,
     RESTORE_FIXTURE_MODE: mode,
     RESTORE_FIXTURE_XACT: xact,
+    RESTORE_XACT_STATUS_WAIT_MS: "2000",
   });
   const xactQueries = () => {
     try {
       return readFileSync(`${receipt}.xact`, "utf8").trim().split("\n");
     } catch {
       return [];
+    }
+  };
+  const xactStart = () => {
+    try {
+      return Number(readFileSync(`${receipt}.xact-start`, "utf8"));
+    } catch {
+      return null;
     }
   };
   const commit = () => {
@@ -267,6 +296,7 @@ if (queryIndex !== -1) {
     env,
     commit,
     xactQueries,
+    xactStart,
     cleanup: () => rmSync(dir, { recursive: true, force: true }),
   };
 }
@@ -291,6 +321,8 @@ export function runRestore({ mode = "exit:0", preview = false, xact = "unknown" 
       ...result,
       commit: f.commit(),
       xactQueries: f.xactQueries(),
+      xactStart: f.xactStart(),
+      ended: Date.now(),
       output: result.stdout + result.stderr,
     };
   } finally {
