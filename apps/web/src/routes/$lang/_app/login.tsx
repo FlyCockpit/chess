@@ -1,6 +1,4 @@
 import { Button, buttonVariants } from "@cockpit-chess/ui/components/button";
-import { Input } from "@cockpit-chess/ui/components/input";
-import { Label } from "@cockpit-chess/ui/components/label";
 import { toast } from "@cockpit-chess/ui/components/sileo";
 import { TextField } from "@cockpit-chess/ui/components/text-field";
 import { cn } from "@cockpit-chess/ui/lib/utils";
@@ -14,17 +12,25 @@ import {
   useNavigate,
   useRouter,
 } from "@tanstack/react-router";
-import { useCallback, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import z from "zod";
 
 import { AuthConfigGate } from "@/components/auth/auth-config-gate";
 import { AuthCard } from "@/components/auth/auth-screen";
+import {
+  cancelTwoFactorChallenge,
+  initialTwoFactorState,
+  startTwoFactorChallenge,
+  TwoFactorChallenge,
+} from "@/components/auth/two-factor-challenge";
 import { useAuthSession } from "@/hooks/use-auth-session";
+import { useIsMountedRef } from "@/hooks/use-is-mounted-ref";
 import { usePeerSessionChange } from "@/hooks/use-peer-session-change";
 import { APP_HOME, appHomeHref } from "@/lib/app-home";
 import { authClient } from "@/lib/auth-client";
 import { markAnonymousOnlyRoute } from "@/lib/document-identity";
+import { clearServerFieldError, setServerFieldError } from "@/lib/form-server-error";
 import { resolveRouteSession } from "@/lib/route-session";
 import { decideAnonymousOnlyRouteAccess } from "@/lib/route-session-access";
 import {
@@ -33,14 +39,10 @@ import {
   watchRunnerClaimIdentity,
 } from "@/lib/runner-claim-link";
 import { setSessionHint } from "@/lib/session-hint";
+import { type SignupMode, signupMode } from "@/lib/signup-mode";
 import { verificationCallback } from "@/lib/verify-email-search";
 import { accountDeletionAcknowledgement } from "@/utils/account-deletion";
-import {
-  codeFailureMessage,
-  friendly,
-  isRateLimit,
-  signInFailureMessage,
-} from "@/utils/friendly-error";
+import { authRequestFailure, isCredentialRejection } from "@/utils/friendly-error";
 import { orpc } from "@/utils/orpc";
 import { safeRedirectTo } from "@/utils/safe-redirect";
 
@@ -65,22 +67,27 @@ export const Route = createFileRoute("/$lang/_app/login")({
   component: LoginPage,
 });
 
-/**
- * The whole 2FA challenge as one state object (rather than five separate
- * `useState` calls) so a step change — entering the challenge, sending an
- * email code, or backing out — is a single update and a single render, with
- * no way for the pieces to drift apart mid-transition.
- *
- * `otpSent` marks the email-OTP path: once the user requests a code by email
- * we verify against verifyOtp instead of verifyTotp.
- */
-const initialTwoFactorState = {
-  active: false,
-  code: "",
-  verifying: false,
-  otpSent: false,
-  sendingOtp: false,
-};
+/** Which sign-in affordances the public app config enables (defaults while it loads). */
+function loginOptions(
+  config:
+    | {
+        ssoEnabled?: boolean;
+        forceSso?: boolean;
+        ssoProviderName?: string | null;
+        signupEnabled?: boolean;
+        adminBootstrapSignupEnabled?: boolean;
+        emailEnabled?: boolean;
+      }
+    | undefined,
+) {
+  return {
+    ssoEnabled: config?.ssoEnabled ?? false,
+    forceSso: config?.forceSso === true,
+    ssoProviderName: config?.ssoProviderName ?? "SSO",
+    accountMode: signupMode(config ?? {}),
+    emailEnabled: config?.emailEnabled ?? false,
+  };
+}
 
 function LoginPage() {
   markAnonymousOnlyRoute();
@@ -88,6 +95,8 @@ function LoginPage() {
   const { redirectTo, accountDeletion } = Route.useSearch();
   const hash = useLocation({ select: (location) => location.hash });
   const [twoFactor, setTwoFactor] = useState(initialTwoFactorState);
+  const pageMounted = useIsMountedRef();
+  const challengeAttempt = useRef(0);
   const authSession = useAuthSession();
   // Another tab signed in: re-run this page's guard, which sends a signed-in
   // visitor on (`redirect-authenticated`) instead of leaving the form up
@@ -104,157 +113,35 @@ function LoginPage() {
   } = useQuery(orpc.appConfig.queryOptions());
   const { t } = useTranslation(["auth", "common", "settings"]);
 
-  const ssoEnabled = configData?.ssoEnabled ?? false;
-  const forceSso = configData?.forceSso === true;
-  const ssoProviderName = configData?.ssoProviderName ?? "SSO";
-  const signupEnabled =
-    !forceSso &&
-    ((configData?.signupEnabled ?? true) || configData?.adminBootstrapSignupEnabled === true);
-  const emailEnabled = configData?.emailEnabled ?? false;
+  const { ssoEnabled, forceSso, ssoProviderName, accountMode, emailEnabled } =
+    loginOptions(configData);
   const postAuthRedirect = safeRedirectTo(redirectTo, lang);
   const identityRedirect = runnerClaimAfterSignIn(redirectTo, lang, hash);
   const claimToken = runnerClaimToken(hash);
-  const sessionPending =
-    authSession.state.status === "pending" || authSession.state.status === "error";
-
-  const handleSsoLogin = async () => {
-    const result = await authClient.signIn.social({
-      provider: "sso",
-      // Back through this page's guard, which confirms (and announces to the
-      // other tabs) the new identity before forwarding: the destination
-      // itself may run no session check at all.
-      callbackURL: `/${lang}/login?redirectTo=${encodeURIComponent(postAuthRedirect)}`,
-    });
-    if (result.error) {
-      console.error("[login.sso]", result.error);
-      toast.error(t("auth:login.ssoFailed"));
-    }
-  };
-
-  const handle2FAVerify = async () => {
-    // Enter and the button both land here; one verification at a time.
-    if (twoFactor.verifying) return;
-    setTwoFactor((s) => ({ ...s, verifying: true }));
-    try {
-      // When the user requested an emailed code we verify against the OTP
-      // endpoint; otherwise the code is a TOTP from their authenticator app.
-      const result = twoFactor.otpSent
-        ? await authClient.twoFactor.verifyOtp({ code: twoFactor.code })
-        : await authClient.twoFactor.verifyTotp({ code: twoFactor.code });
-      if (result.error) {
-        console.error("[login.twoFactor.verify]", result.error);
-        // "That code didn't work" only when the code itself was rejected; a
-        // server, network or rate-limit failure says so. The code stays as
-        // typed either way, so the same one can be sent again.
-        toast.error(codeFailureMessage(result.error, t("auth:errors.invalidTotp")));
-      } else {
-        toast.success(t("auth:signedInSuccess"));
-        window.location.assign(identityRedirect);
-      }
-    } catch (err) {
-      // The request itself failed (offline, server unreachable).
-      console.error("[login.twoFactor.verify]", err);
-      toast.error(codeFailureMessage(err, t("auth:errors.invalidTotp")));
-    } finally {
-      setTwoFactor((s) => ({ ...s, verifying: false }));
-    }
-  };
-
-  const handleSendEmailOtp = async () => {
-    setTwoFactor((s) => ({ ...s, sendingOtp: true }));
-    try {
-      // Delivery-aware preflight: Better-Auth's send-otp endpoint reports
-      // success even when SMTP delivery fails, so verify the transport is
-      // actually reachable before telling the user a code is on the way.
-      const preflight = await orpc.auth.verifyEmailTransport.call().catch((err) => {
-        console.error("[login.twoFactor.verifyEmailTransport]", err);
-        return { ok: false };
-      });
-      if (!preflight.ok) {
-        toast.error(t("auth:twoFactor.couldNotSendCode"));
-        return;
-      }
-      const result = await authClient.twoFactor.sendOtp();
-      if (result.error) {
-        console.error("[login.twoFactor.sendOtp]", result.error);
-        toast.error(
-          isRateLimit(result.error) ? friendly(result.error) : t("auth:twoFactor.couldNotSendCode"),
-        );
-        return;
-      }
-      setTwoFactor((s) => ({ ...s, otpSent: true, code: "" }));
-      toast.success(t("auth:twoFactor.codeSent"));
-    } catch (err) {
-      // The request itself failed (offline, server unreachable).
-      console.error("[login.twoFactor.sendOtp]", err);
-      toast.error(friendly(err, t("auth:twoFactor.couldNotSendCode")));
-    } finally {
-      setTwoFactor((s) => ({ ...s, sendingOtp: false }));
-    }
-  };
+  const sessionPending = authSession.state.status === "pending";
+  const sessionError = authSession.state.status === "error";
 
   return (
     <AuthConfigGate
       isPending={sessionPending || configPending}
-      isError={configError}
-      onRetry={() => refetchConfig()}
+      isError={sessionError || configError}
+      onRetry={() => {
+        if (sessionError) void authSession.actions.retry();
+        void refetchConfig();
+      }}
     >
       {twoFactor.active ? (
-        <AuthCard
-          title={t("auth:twoFactor.title")}
-          description={
-            twoFactor.otpSent
-              ? t("auth:twoFactor.emailCodeDescription")
-              : t("auth:twoFactor.description")
-          }
-        >
-          <div className="space-y-2">
-            <Label htmlFor="totp-code">{t("auth:fields.verificationCode")}</Label>
-            <Input
-              id="totp-code"
-              placeholder="000000"
-              value={twoFactor.code}
-              onChange={(e) => setTwoFactor((s) => ({ ...s, code: e.target.value }))}
-              inputMode="numeric"
-              autoComplete="one-time-code"
-              maxLength={6}
-              className="text-center text-lg tracking-widest"
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && twoFactor.code.length === 6) {
-                  handle2FAVerify();
-                }
-              }}
-            />
-          </div>
-          <Button
-            className="min-h-[44px] w-full"
-            onClick={handle2FAVerify}
-            disabled={twoFactor.code.length !== 6 || twoFactor.verifying}
-          >
-            {twoFactor.verifying ? t("auth:twoFactor.verifying") : t("auth:twoFactor.verify")}
-          </Button>
-          {emailEnabled && (
-            <Button
-              variant="outline"
-              className="min-h-[44px] w-full"
-              onClick={handleSendEmailOtp}
-              disabled={twoFactor.sendingOtp}
-            >
-              {twoFactor.sendingOtp
-                ? t("auth:twoFactor.sendingCode")
-                : twoFactor.otpSent
-                  ? t("auth:twoFactor.resendEmailCode")
-                  : t("auth:twoFactor.emailMeCode")}
-            </Button>
-          )}
-          <Button
-            variant="ghost"
-            className="min-h-[44px] w-full"
-            onClick={() => setTwoFactor(initialTwoFactorState)}
-          >
-            {t("auth:twoFactor.back")}
-          </Button>
-        </AuthCard>
+        <TwoFactorChallenge
+          twoFactor={twoFactor}
+          setTwoFactor={setTwoFactor}
+          emailEnabled={emailEnabled}
+          postAuthRedirect={identityRedirect}
+          isAttemptActive={(attempt) => pageMounted.current && challengeAttempt.current === attempt}
+          onCancel={() => {
+            challengeAttempt.current += 1;
+            setTwoFactor(cancelTwoFactorChallenge());
+          }}
+        />
       ) : (
         <AuthCard
           title={t("auth:login.signinTitle")}
@@ -272,37 +159,13 @@ function LoginPage() {
             </p>
           ) : null}
           {ssoEnabled && (
-            <>
-              {claimToken ? (
-                <>
-                  <Link
-                    to="/$lang/login"
-                    params={{ lang }}
-                    search={{ redirectTo: postAuthRedirect }}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className={cn(buttonVariants({ variant: "outline" }), "min-h-[44px] w-full")}
-                  >
-                    {t("auth:runnerClaim.ssoContinue", { provider: ssoProviderName })}
-                  </Link>
-                  <p className="text-sm text-muted-foreground">{t("auth:runnerClaim.newTab")}</p>
-                </>
-              ) : (
-                <Button variant="outline" className="min-h-[44px] w-full" onClick={handleSsoLogin}>
-                  {t("auth:login.ssoContinue", { provider: ssoProviderName })}
-                </Button>
-              )}
-              {!forceSso && (
-                <div className="relative">
-                  <div className="absolute inset-0 flex items-center">
-                    <span className="w-full border-t" />
-                  </div>
-                  <div className="relative flex justify-center text-xs uppercase">
-                    <span className="bg-card px-2 text-muted-foreground">{t("auth:login.or")}</span>
-                  </div>
-                </div>
-              )}
-            </>
+            <SsoSignIn
+              lang={lang}
+              providerName={ssoProviderName}
+              postAuthRedirect={postAuthRedirect}
+              keepClaimTab={claimToken !== null}
+              showDivider={!forceSso}
+            />
           )}
           {!forceSso && (
             <SignInForm
@@ -311,7 +174,11 @@ function LoginPage() {
               identityRedirect={identityRedirect}
               keepClaimTab={claimToken !== null}
               showForgotPassword={emailEnabled}
-              onNeeds2FA={() => setTwoFactor({ ...initialTwoFactorState, active: true })}
+              onNeeds2FA={() => {
+                if (!pageMounted.current) return;
+                challengeAttempt.current += 1;
+                setTwoFactor(startTwoFactorChallenge(challengeAttempt.current));
+              }}
             />
           )}
           {forceSso && !ssoEnabled && (
@@ -319,26 +186,138 @@ function LoginPage() {
               {t("auth:login.ssoUnavailable")}
             </div>
           )}
-          {signupEnabled && (
-            // `max-sm:-mt-2`: on phones the link's 44px box may use half of the
-            // gap above it (its text sits 12px inside the box), which helps
-            // keep it above a first visit's cookie banner (docs/design-system.md).
-            <div className="text-center max-sm:-mt-2">
-              <Link
-                to="/$lang/signup"
-                params={{ lang }}
-                search={{ redirectTo }}
-                target={claimToken ? "_blank" : undefined}
-                rel={claimToken ? "noopener noreferrer" : undefined}
-                className={cn(buttonVariants({ variant: "link" }), "min-h-[44px]")}
-              >
-                {t("auth:login.signupHint")}
-              </Link>
-            </div>
-          )}
+          <SignupEntry
+            mode={accountMode}
+            lang={lang}
+            redirectTo={redirectTo}
+            keepClaimTab={claimToken !== null}
+          />
         </AuthCard>
       )}
     </AuthConfigGate>
+  );
+}
+
+/**
+ * The line under the sign-in form that says how to get an account: a link to
+ * `/signup` while sign-up is open, a "set up this server" link while only the
+ * `ADMIN_EMAILS` bootstrap is open, and the invite-only note when it is
+ * closed, so a visitor without an account is never left guessing.
+ */
+function SignupEntry({
+  mode,
+  lang,
+  redirectTo,
+  keepClaimTab,
+}: {
+  mode: SignupMode;
+  lang: string;
+  redirectTo: string | undefined;
+  keepClaimTab: boolean;
+}) {
+  const { t } = useTranslation(["auth"]);
+  if (mode === "sso") return null;
+  if (mode === "closed") {
+    return (
+      <p className="text-center text-sm text-muted-foreground">{t("auth:signupMode.inviteOnly")}</p>
+    );
+  }
+  return (
+    // `max-sm:-mt-2`: on phones the link's 44px box may use half of the
+    // gap above it (its text sits 12px inside the box), which helps
+    // keep it above a first visit's cookie banner (docs/design-system.md).
+    <div className="text-center max-sm:-mt-2">
+      <Link
+        to="/$lang/signup"
+        params={{ lang }}
+        search={{ redirectTo }}
+        target={keepClaimTab ? "_blank" : undefined}
+        rel={keepClaimTab ? "noopener noreferrer" : undefined}
+        className={cn(buttonVariants({ variant: "link" }), "min-h-[44px] whitespace-normal")}
+      >
+        {mode === "bootstrap" ? t("auth:signupMode.setupHint") : t("auth:login.signupHint")}
+      </Link>
+    </div>
+  );
+}
+
+function SsoSignIn({
+  lang,
+  providerName,
+  postAuthRedirect,
+  keepClaimTab,
+  showDivider,
+}: {
+  lang: string;
+  providerName: string;
+  postAuthRedirect: string;
+  keepClaimTab: boolean;
+  /** The "or" rule above the password form; omitted when SSO is the only way in. */
+  showDivider: boolean;
+}) {
+  const { t } = useTranslation(["auth", "common"]);
+  const [pending, setPending] = useState(false);
+
+  const handleSsoLogin = async () => {
+    if (pending) return;
+    setPending(true);
+    try {
+      const result = await authClient.signIn.social({
+        provider: "sso",
+        // Back through this page's guard, which confirms (and announces to the
+        // other tabs) the new identity before forwarding: the destination
+        // itself may run no session check at all.
+        callbackURL: `/${lang}/login?redirectTo=${encodeURIComponent(postAuthRedirect)}`,
+      });
+      if (result.error) {
+        console.error("[login.sso]", result.error);
+        toast.error(t("auth:login.ssoFailed"));
+      }
+    } catch (err) {
+      console.error("[login.sso]", err);
+      toast.error(t("auth:login.ssoFailed"));
+    } finally {
+      setPending(false);
+    }
+  };
+
+  return (
+    <>
+      {keepClaimTab ? (
+        <>
+          <Link
+            to="/$lang/login"
+            params={{ lang }}
+            search={{ redirectTo: postAuthRedirect }}
+            target="_blank"
+            rel="noopener noreferrer"
+            className={cn(buttonVariants({ variant: "outline" }), "min-h-[44px] w-full")}
+          >
+            {t("auth:runnerClaim.ssoContinue", { provider: providerName })}
+          </Link>
+          <p className="text-sm text-muted-foreground">{t("auth:runnerClaim.newTab")}</p>
+        </>
+      ) : (
+        <Button
+          variant="outline"
+          className="min-h-[44px] w-full"
+          onClick={handleSsoLogin}
+          disabled={pending}
+        >
+          {t("auth:login.ssoContinue", { provider: providerName })}
+        </Button>
+      )}
+      {showDivider && (
+        <div className="relative">
+          <div className="absolute inset-0 flex items-center">
+            <span className="w-full border-t" />
+          </div>
+          <div className="relative flex justify-center text-xs uppercase">
+            <span className="bg-card px-2 text-muted-foreground">{t("auth:login.or")}</span>
+          </div>
+        </div>
+      )}
+    </>
   );
 }
 
@@ -360,10 +339,17 @@ function SignInForm({
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const { t } = useTranslation(["auth"]);
+  const passwordInput = useRef<HTMLInputElement>(null);
+  // "Not verified yet" is a notice under the email field, not a field error:
+  // a field error would keep the form unsubmittable until the email is edited,
+  // but the fix happens elsewhere (the link in the inbox) and the same
+  // credentials must work right after it.
+  const [unverified, setUnverified] = useState(false);
 
   const form = useForm({
     defaultValues: { email: "", password: "" },
     onSubmit: async ({ value }) => {
+      setUnverified(false);
       let result: Awaited<ReturnType<typeof authClient.signIn.email>>;
       try {
         result = await authClient.signIn.email({
@@ -383,7 +369,7 @@ function SignInForm({
         // The request itself failed (offline, server unreachable): say so,
         // and the same credentials can be sent again.
         console.error("[login.signIn]", err);
-        toast.error(signInFailureMessage(err, t("auth:errors.invalidCredentials")));
+        toast.error(authRequestFailure(err));
         return;
       }
       if (result.error) {
@@ -395,28 +381,25 @@ function SignInForm({
         //
         // `emailVerification.sendOnSignIn` is on, so Better-Auth has already
         // mailed a fresh link by the time we get here — but the original may
-        // have expired days ago, so the toast also offers the resend page
-        // rather than leaving a dead end if that mail doesn't arrive.
+        // have expired days ago, so the message under the email field comes
+        // with a link to the resend page rather than leaving a dead end if
+        // that mail doesn't arrive.
         if (result.error.code === "EMAIL_NOT_VERIFIED") {
-          toast.error(t("auth:verifyEmail.notVerified"), {
-            action: {
-              label: t("auth:verifyEmail.resend"),
-              onClick: () =>
-                navigate({
-                  to: "/$lang/verify-email",
-                  params: { lang },
-                  // No `ok`: this is a self-navigation, not a verification hop,
-                  // so the page must show its neutral resend state.
-                  search: { error: undefined, ok: undefined, redirectTo },
-                }),
-            },
-          });
+          setUnverified(true);
           return;
         }
         // "Doesn't match" only for a true credential rejection; a rate limit,
         // a 5xx or a 401 FAILED_TO_CREATE_SESSION (the credentials were
         // right) gets the shared failure copy instead.
-        toast.error(signInFailureMessage(result.error, t("auth:errors.invalidCredentials")));
+        if (!isCredentialRejection(result.error)) {
+          toast.error(authRequestFailure(result.error));
+          return;
+        }
+        // Under the password field (it is the one the user retypes), never
+        // saying which of the two was wrong.
+        setServerFieldError(form, "password", t("auth:errors.invalidCredentials"));
+        passwordInput.current?.focus();
+        passwordInput.current?.select();
         return;
       }
       if ((result.data as Record<string, unknown>)?.twoFactorRedirect) {
@@ -454,14 +437,40 @@ function SignInForm({
       }}
       className="space-y-4"
     >
-      <form.Field name="email">
+      <form.Field
+        name="email"
+        // A wrong email or password is shown under the password field; fixing
+        // just the email must make the form submittable again.
+        listeners={{ onChange: () => clearServerFieldError(form, "password") }}
+      >
         {(field) => (
-          <TextField
-            field={field}
-            label={t("auth:fields.email")}
-            type="email"
-            autoComplete="email"
-          />
+          <div className="space-y-1">
+            <TextField
+              field={field}
+              label={t("auth:fields.email")}
+              type="email"
+              autoComplete="email"
+            />
+            {unverified && (
+              <p role="alert" className="text-sm text-destructive">
+                {t("auth:verifyEmail.notVerified")}
+              </p>
+            )}
+            {unverified && (
+              <Link
+                to="/$lang/verify-email"
+                params={{ lang }}
+                // No `ok`: this is a self-navigation, not a verification hop,
+                // so the page must show its neutral resend state.
+                search={{ error: undefined, ok: undefined, redirectTo }}
+                target={keepClaimTab ? "_blank" : undefined}
+                rel={keepClaimTab ? "noopener noreferrer" : undefined}
+                className={cn(buttonVariants({ variant: "link" }), "min-h-[44px] px-0")}
+              >
+                {t("auth:verifyEmail.resend")}
+              </Link>
+            )}
+          </div>
         )}
       </form.Field>
 
@@ -478,6 +487,7 @@ function SignInForm({
           {(field) => (
             <TextField
               field={field}
+              ref={passwordInput}
               label={t("auth:fields.password")}
               type="password"
               autoComplete="current-password"

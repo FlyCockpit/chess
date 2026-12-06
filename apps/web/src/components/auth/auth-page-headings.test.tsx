@@ -84,6 +84,7 @@ vi.mock("@/server/auth-session", () => ({
 }));
 
 const { AuthConfigGate } = await import("@/components/auth/auth-config-gate");
+const { SignupCreatedCard } = await import("@/components/auth/signup-created-card");
 const routes = {
   login: (await import("@/routes/$lang/_app/login")).Route,
   signup: (await import("@/routes/$lang/_app/signup")).Route,
@@ -128,7 +129,14 @@ function h1s(html: string): string[] {
 }
 
 const OPEN = { signupEnabled: true, adminBootstrapSignupEnabled: false, emailEnabled: true };
-const FORCE_SSO = { signupEnabled: true, forceSso: true, ssoEnabled: true };
+const BOOTSTRAP = { signupEnabled: false, adminBootstrapSignupEnabled: true, emailEnabled: true };
+const CLOSED = { signupEnabled: false, adminBootstrapSignupEnabled: false, emailEnabled: true };
+const FORCE_SSO = {
+  signupEnabled: true,
+  forceSso: true,
+  ssoEnabled: true,
+  ssoProviderName: "Okta",
+};
 
 describe("one h1 per auth page: the card's title", () => {
   it("offers terms and privacy before submitting signup, without asserting clickwrap acceptance", () => {
@@ -143,7 +151,9 @@ describe("one h1 per auth page: the card's title", () => {
 
   it.each([
     ["sign-in", routes.login, OPEN, {}, enAuth.login.signinTitle],
-    ["sign-up", routes.signup, OPEN, {}, enAuth.login.createAccount],
+    ["sign-up, open", routes.signup, OPEN, {}, enAuth.login.createAccount],
+    ["sign-up, bootstrap", routes.signup, BOOTSTRAP, {}, enAuth.signupMode.setupTitle],
+    ["sign-up, closed", routes.signup, CLOSED, {}, enAuth.signupMode.closedTitle],
     ["sign-up, SSO required", routes.signup, FORCE_SSO, {}, enAuth.login.ssoRequiredTitle],
     ["forgot password", routes.forgot, OPEN, {}, enAuth.forgotPassword.title],
     ["reset password", routes.reset, OPEN, { token: "t" }, enAuth.resetPassword.title],
@@ -225,5 +235,121 @@ describe("verify-email without resend form", () => {
     expect(html).toContain(enAuth.login.ssoRequiredDescription);
     expect(html).not.toContain(enAuth.verifyEmail.emailUnavailable);
     expect(html).not.toContain(enAuth.verifyEmail.pendingDescription);
+  });
+});
+
+function links(html: string) {
+  return [...html.matchAll(/<a data-to="([^"]*)"[^>]*>([\s\S]*?)<\/a>/g)].map(
+    ([, to = "", inner = ""]) => ({ to, text: inner.replace(/<[^>]*>/g, "") }),
+  );
+}
+
+describe("sign-in and /signup modes", () => {
+  it("titles sign-in neutrally as Sign In", () => {
+    fixture.config = OPEN;
+    const Page = component(routes.login);
+    expect(render(<Page />)).toContain(`>${enAuth.login.signinTitle}<`);
+    expect(enAuth.login.signinTitle).toBe("Sign In");
+  });
+
+  it("shows invite-only copy on sign-in when closed, setup hint on bootstrap, nothing under forceSso", () => {
+    const Page = component(routes.login);
+
+    fixture.config = OPEN;
+    expect(
+      links(render(<Page />))
+        .filter((l) => l.to === "/$lang/signup")
+        .map((l) => l.text),
+    ).toEqual([enAuth.login.signupHint]);
+
+    fixture.config = BOOTSTRAP;
+    expect(
+      links(render(<Page />))
+        .filter((l) => l.to === "/$lang/signup")
+        .map((l) => l.text),
+    ).toEqual([enAuth.signupMode.setupHint]);
+
+    fixture.config = CLOSED;
+    const closedHtml = render(<Page />);
+    expect(links(closedHtml).filter((l) => l.to === "/$lang/signup")).toEqual([]);
+    expect(closedHtml).toContain(enAuth.signupMode.inviteOnly);
+
+    fixture.config = FORCE_SSO;
+    const ssoHtml = render(<Page />);
+    expect(ssoHtml).toContain(enAuth.login.ssoOnlyDescription.replace("{{provider}}", "Okta"));
+    expect(links(ssoHtml).filter((l) => l.to === "/$lang/signup")).toEqual([]);
+    expect(ssoHtml).not.toContain(enAuth.signupMode.inviteOnly);
+  });
+
+  it("shows the password rule up front on /signup open and renders closed/bootstrap cards", () => {
+    const Page = component(routes.signup);
+
+    fixture.config = OPEN;
+    const openHtml = render(<Page />);
+    const rule = enAuth.fields.passwordRule.replace("{{min}}", "12");
+    const descMatch = openHtml.match(/<div id="([^"]*-password-description)"[^>]*>([^<]*)<\/div>/);
+    expect(descMatch?.[2]).toBe(rule);
+    const input = openHtml.match(/<input[^>]*name="password"[^>]*>/)?.[0] ?? "";
+    expect(input).toContain(`aria-describedby="${descMatch?.[1]}"`);
+    expect(input).not.toContain('aria-invalid="');
+
+    fixture.config = BOOTSTRAP;
+    const bootHtml = render(<Page />);
+    expect(bootHtml).toContain(enAuth.signupMode.setupTitle);
+    expect(bootHtml).toContain(enAuth.signupMode.setupOthers);
+    expect(bootHtml).toContain('name="password"');
+
+    fixture.config = CLOSED;
+    const closedHtml = render(<Page />);
+    expect(closedHtml).toContain(enAuth.signupMode.closedTitle);
+    expect(closedHtml).toContain(enAuth.signupMode.closedDescription);
+    expect(closedHtml).not.toContain("<input");
+    expect(
+      links(closedHtml)
+        .filter((l) => l.to === "/$lang/login")
+        .map((l) => l.text),
+    ).toEqual([enAuth.login.signIn]);
+  });
+
+  it("lets closed /signup render its card in beforeLoad while forceSso still redirects", async () => {
+    const beforeLoad = (
+      routes.signup as unknown as {
+        options: { beforeLoad: (ctx: unknown) => Promise<void> };
+      }
+    ).options.beforeLoad;
+    const ctx = (config: Record<string, unknown>) => ({
+      context: { queryClient: { ensureQueryData: async () => config } },
+      params: { lang: "en-US" },
+      search: {},
+    });
+    await expect(beforeLoad(ctx(CLOSED))).resolves.toBeUndefined();
+    await expect(beforeLoad(ctx(FORCE_SSO))).rejects.toMatchObject({
+      redirect: { to: "/$lang/login" },
+    });
+  });
+
+  it("SignupCreatedCard shows resend with redirectTo when email is on and omits it when off", () => {
+    const withMail = render(
+      <SignupCreatedCard
+        lang="en-US"
+        email="ada@example.test"
+        canResend={true}
+        redirectTo="/en-US/?tab=studio"
+      />,
+    ).replaceAll("&#x27;", "'");
+    expect(withMail).toContain(enAuth.verifyEmail.sentTitle);
+    expect(withMail).toContain(enAuth.verifyEmail.resend);
+    expect(withMail).toContain('data-redirect="/en-US/?tab=studio"');
+
+    const noMail = render(
+      <SignupCreatedCard
+        lang="en-US"
+        email="ada@example.test"
+        canResend={false}
+        redirectTo={undefined}
+      />,
+    ).replaceAll("&#x27;", "'");
+    expect(noMail).toContain(enAuth.verifyEmail.pendingTitle);
+    expect(noMail).not.toContain(enAuth.verifyEmail.resend);
   });
 });

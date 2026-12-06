@@ -40,6 +40,7 @@ import {
 import { deviceFlowSessionData } from "./device-session-origin.js";
 import { refuseEmailChange } from "./email-change-policy.js";
 import { createPasswordPepper } from "./password-pepper.js";
+import { PASSWORD_MAX_LENGTH, PASSWORD_MIN_LENGTH } from "./password-policy.js";
 import {
   isResetLinkRedeemable,
   neutralizeUnavailablePasswordResetResponse,
@@ -181,7 +182,8 @@ export const auth = betterAuth({
     // reset-password forms mirror this; the login form deliberately does not,
     // since an account created under an older policy must still be able to
     // authenticate.
-    minPasswordLength: 12,
+    minPasswordLength: PASSWORD_MIN_LENGTH,
+    maxPasswordLength: PASSWORD_MAX_LENGTH,
     password: { hash: passwordPepper.hash, verify: passwordPepper.verify },
     // Token consumption, mailbox proof, competing-link deletion and password
     // commit share the selective adapter transaction. A failed password write

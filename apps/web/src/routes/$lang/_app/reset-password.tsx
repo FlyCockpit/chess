@@ -13,6 +13,7 @@ import { AuthCard } from "@/components/auth/auth-screen";
 import { InlineRetry } from "@/components/inline-retry";
 import { authClient } from "@/lib/auth-client";
 import { markAnonymousOnlyRoute } from "@/lib/document-identity";
+import { newPasswordSchema, PASSWORD_MIN_LENGTH } from "@/lib/password-policy";
 import { ensureRouteQuery } from "@/lib/route-query";
 import { resolveRouteSession } from "@/lib/route-session";
 import { decideAnonymousOnlyRouteAccess } from "@/lib/route-session-access";
@@ -248,9 +249,10 @@ function ResetPasswordForm({
       // lives in the `validation` namespace.
       onSubmit: z
         .object({
-          // 128 matches Better-Auth's default maxPasswordLength.
-          newPassword: z.string().min(12).max(128),
-          confirmPassword: z.string().min(12),
+          // The same length rule Better-Auth enforces (lib/password-policy.ts).
+          newPassword: newPasswordSchema(),
+          // Only has to match; the rule is reported once, on the new password.
+          confirmPassword: z.string().min(1),
         })
         .refine((v) => v.newPassword === v.confirmPassword, {
           message: t("validation:passwordsMustMatch"),
@@ -280,6 +282,7 @@ function ResetPasswordForm({
           <TextField
             field={field}
             label={t("auth:resetPassword.newPasswordLabel")}
+            description={t("auth:fields.passwordRule", { min: PASSWORD_MIN_LENGTH })}
             type="password"
             autoComplete="new-password"
           />

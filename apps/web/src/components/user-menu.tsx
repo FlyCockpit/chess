@@ -13,6 +13,7 @@ import { DEFAULT_LOCALE, isSupportedLocale } from "@/i18n/config";
 import { signOutAndLeave, signOutFailureKey } from "@/lib/explicit-sign-out";
 import { runnerClaimToken } from "@/lib/runner-claim-link";
 import { runSessionCheck } from "@/lib/session-retry";
+import { signupMode } from "@/lib/signup-mode";
 import { orpc } from "@/utils/orpc";
 import { safeRedirectTo } from "@/utils/safe-redirect";
 
@@ -108,10 +109,8 @@ export default function UserMenu() {
     // only until an administrator exists (appConfig), and then the operator
     // needs this way in. Forced SSO never offers it: the sign-up page refuses
     // it and the identity provider is the only way in.
-    const showSignUp =
-      !configPending &&
-      configData?.forceSso !== true &&
-      (configData?.signupEnabled === true || configData?.adminBootstrapSignupEnabled === true);
+    const mode = !configPending && configData ? signupMode(configData) : undefined;
+    const showSignUp = mode === "open" || mode === "bootstrap";
     return (
       <div className="flex items-center gap-2">
         {/* Below `sm:` both are 44px icon buttons, named by `aria-label`, so

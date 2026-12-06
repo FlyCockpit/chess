@@ -73,6 +73,7 @@ vi.mock("@/lib/document-identity", () => ({
 vi.mock("@/lib/explicit-sign-out", () => ({ signOutAndLeave: fixture.signOutAndLeave }));
 vi.mock("@/utils/orpc", () => ({
   orpc: {
+    appConfig: { queryOptions: () => ({}) },
     auth: { passwordCapabilities: { queryOptions: () => ({}) } },
     settings: { deleteAccount: { mutationOptions: (options: unknown) => options } },
   },

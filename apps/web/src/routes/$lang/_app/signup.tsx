@@ -5,19 +5,22 @@ import { cn } from "@cockpit-chess/ui/lib/utils";
 import { useForm } from "@tanstack/react-form";
 import { useQuery } from "@tanstack/react-query";
 import { createFileRoute, Link, redirect } from "@tanstack/react-router";
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import z from "zod";
 
 import { AuthConfigGate } from "@/components/auth/auth-config-gate";
 import { AuthCard } from "@/components/auth/auth-screen";
-import { ResendVerification } from "@/components/auth/resend-verification";
+import { SignupCreatedCard } from "@/components/auth/signup-created-card";
 import { useAuthSession } from "@/hooks/use-auth-session";
 import { authClient } from "@/lib/auth-client";
 import { markAnonymousOnlyRoute } from "@/lib/document-identity";
+import { setServerFieldError } from "@/lib/form-server-error";
+import { newPasswordSchema, PASSWORD_MIN_LENGTH } from "@/lib/password-policy";
 import { ensureRouteQuery } from "@/lib/route-query";
 import { resolveRouteSession } from "@/lib/route-session";
 import { decideAnonymousOnlyRouteAccess } from "@/lib/route-session-access";
+import { signupMode } from "@/lib/signup-mode";
 import { verificationCallback } from "@/lib/verify-email-search";
 import { friendly } from "@/utils/friendly-error";
 import { orpc } from "@/utils/orpc";
@@ -37,7 +40,10 @@ export const Route = createFileRoute("/$lang/_app/signup")({
     const cfg = await ensureRouteQuery(context.queryClient, orpc.appConfig.queryKey(), () =>
       orpc.appConfig.call(),
     );
-    if (cfg.forceSso || (!cfg.signupEnabled && !cfg.adminBootstrapSignupEnabled)) {
+    // SSO-only servers have no password sign-up at all: their sign-in page
+    // explains it. A closed (invite-only) server renders its own state below
+    // instead of a silent bounce, so the visitor learns why there is no form.
+    if (cfg.forceSso) {
       throw redirect({ to: "/$lang/login", params: { lang: params.lang }, search });
     }
   },
@@ -64,13 +70,14 @@ function SignupPage() {
   // is kept only to name it back to the user and to target a resend.
   const [pendingEmail, setPendingEmail] = useState<string | null>(null);
 
-  const forceSso = configData?.forceSso === true;
+  const mode = signupMode(configData ?? {});
+  const forceSso = mode === "sso";
   // Same gate as /$lang/verify-email: resending needs a working mail transport
   // and a password flow to come back to. Without it the card below must not
   // claim a link was sent, or offer a button that can only ever error.
   const canResend = configData?.emailEnabled === true && !forceSso;
-  const sessionPending =
-    authSession.state.status === "pending" || authSession.state.status === "error";
+  const sessionPending = authSession.state.status === "pending";
+  const sessionError = authSession.state.status === "error";
 
   let body: ReactNode;
   if (forceSso) {
@@ -90,17 +97,20 @@ function SignupPage() {
       </AuthCard>
     );
   } else if (pendingEmail) {
-    // Terminal state after a successful signup: the account exists but is inert
-    // until the emailed link is clicked, so say that plainly instead of dropping
-    // the user back on a form or bouncing them off an authenticated route.
+    body = (
+      <SignupCreatedCard
+        lang={lang}
+        email={pendingEmail}
+        canResend={canResend}
+        redirectTo={redirectTo}
+      />
+    );
+  } else if (mode === "closed") {
+    // Invite-only: say so, and point at the one thing this visitor can do here.
     body = (
       <AuthCard
-        title={canResend ? t("auth:verifyEmail.sentTitle") : t("auth:verifyEmail.pendingTitle")}
-        description={
-          canResend
-            ? t("auth:verifyEmail.sentDescription", { email: pendingEmail })
-            : t("auth:verifyEmail.accountCreatedNoEmail", { email: pendingEmail })
-        }
+        title={t("auth:signupMode.closedTitle")}
+        description={t("auth:signupMode.closedDescription")}
       >
         <Link
           to="/$lang/login"
@@ -108,16 +118,21 @@ function SignupPage() {
           search={{ redirectTo }}
           className={cn(buttonVariants(), "min-h-[44px] w-full")}
         >
-          {t("auth:verifyEmail.signIn")}
+          {t("auth:login.signIn")}
         </Link>
-        {canResend ? <ResendVerification email={pendingEmail} redirectTo={redirectTo} /> : null}
       </AuthCard>
     );
   } else {
+    // `open`, or `bootstrap`: only the ADMIN_EMAILS addresses can sign up, so
+    // the card is about setting up the server, and tells everyone else it is
+    // invite-only (the flag cannot say whether the admin already exists).
+    const bootstrap = mode === "bootstrap";
     body = (
       <AuthCard
-        title={t("auth:login.createAccount")}
-        description={t("auth:login.createDescription")}
+        title={bootstrap ? t("auth:signupMode.setupTitle") : t("auth:login.createAccount")}
+        description={
+          bootstrap ? t("auth:signupMode.setupDescription") : t("auth:login.createDescription")
+        }
       >
         <p className="text-sm text-muted-foreground">{t("common:legal.signupIntro")}</p>
         <div className="flex flex-wrap gap-x-4 text-sm">
@@ -136,7 +151,17 @@ function SignupPage() {
             {t("common:legal.privacy.title")}
           </Link>
         </div>
-        <SignUpForm lang={lang} redirectTo={redirectTo} onSignedUp={setPendingEmail} />
+        <SignUpForm
+          bootstrap={bootstrap}
+          lang={lang}
+          redirectTo={redirectTo}
+          onSignedUp={setPendingEmail}
+        />
+        {bootstrap && (
+          <p className="text-center text-sm text-muted-foreground">
+            {t("auth:signupMode.setupOthers")}
+          </p>
+        )}
         <div className="text-center">
           <Link
             to="/$lang/login"
@@ -154,8 +179,11 @@ function SignupPage() {
   return (
     <AuthConfigGate
       isPending={sessionPending || configPending}
-      isError={configError}
-      onRetry={() => refetchConfig()}
+      isError={sessionError || configError}
+      onRetry={() => {
+        if (sessionError) void authSession.actions.retry();
+        void refetchConfig();
+      }}
     >
       {body}
     </AuthConfigGate>
@@ -163,15 +191,19 @@ function SignupPage() {
 }
 
 function SignUpForm({
+  bootstrap,
   lang,
   redirectTo,
   onSignedUp,
 }: {
+  /** Only the ADMIN_EMAILS addresses can sign up (sign-up mode `bootstrap`). */
+  bootstrap: boolean;
   lang: string;
   redirectTo?: string;
   onSignedUp: (email: string) => void;
 }) {
   const { t } = useTranslation(["auth"]);
+  const emailInput = useRef<HTMLInputElement>(null);
 
   const form = useForm({
     defaultValues: { name: "", email: "", password: "" },
@@ -193,18 +225,29 @@ function SignUpForm({
       }
       if (result.error) {
         console.error("[signup.signUp]", result.error);
-        toast.error(
-          result.error?.status === 409
-            ? t("auth:errors.accountAlreadyRegistered")
-            : friendly(result.error, t("auth:errors.couldNotCreateAccount")),
-        );
         // Better-Auth's database hook rejects signup-disabled attempts with a
         // plain Error, which the sign-up route converts to this generic 422 —
-        // the same response for every address, member or not, so reading it
-        // reveals nothing about whether an admin already exists (see
-        // apps/server/src/signup-gate.ts). Dev-only, and guarded here (not in
-        // a shared util) so the hint string tree-shakes out of prod bundles.
-        if (import.meta.env.DEV && result.error?.code === "FAILED_TO_CREATE_USER") {
+        // the same response for every address, member or not, registered or
+        // not, so reading it reveals nothing about whether an admin already
+        // exists (see apps/server/src/signup-gate.ts). In bootstrap mode that
+        // is the expected answer for anyone but the administrator, so the
+        // copy under the email field is written to be true for every address.
+        const blocked = result.error.code === "FAILED_TO_CREATE_USER";
+        if (result.error.status === 409 || (bootstrap && blocked)) {
+          setServerFieldError(
+            form,
+            "email",
+            result.error.status === 409
+              ? t("auth:errors.accountAlreadyRegistered")
+              : t("auth:signupMode.setupRejected"),
+          );
+          emailInput.current?.focus();
+        } else {
+          toast.error(friendly(result.error, t("auth:errors.couldNotCreateAccount")));
+        }
+        // Dev-only, and guarded here (not in a shared util) so the hint string
+        // tree-shakes out of prod bundles.
+        if (import.meta.env.DEV && blocked) {
           toast.error(t("auth:errors.signupDisabledDevHint"));
         }
         return;
@@ -223,7 +266,7 @@ function SignUpForm({
       onSubmit: z.object({
         name: z.string().min(2),
         email: z.email(),
-        password: z.string().min(12),
+        password: newPasswordSchema(),
       }),
     },
   });
@@ -252,6 +295,7 @@ function SignUpForm({
         {(field) => (
           <TextField
             field={field}
+            ref={emailInput}
             label={t("auth:fields.email")}
             type="email"
             autoComplete="email"
@@ -264,6 +308,7 @@ function SignUpForm({
           <TextField
             field={field}
             label={t("auth:fields.password")}
+            description={t("auth:fields.passwordRule", { min: PASSWORD_MIN_LENGTH })}
             type="password"
             autoComplete="new-password"
           />

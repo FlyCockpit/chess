@@ -16,10 +16,12 @@ import { useForm } from "@tanstack/react-form";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { createFileRoute } from "@tanstack/react-router";
 import { KeyRound, ShieldCheck, ShieldOff } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import z from "zod";
 
+import { ONE_TIME_CODE_LENGTH, OneTimeCodeField } from "@/components/auth/plain-field";
+import { TwoFactorPasswordConfirm } from "@/components/auth/two-factor-password-confirm";
 import { ConfirmDeleteDialog } from "@/components/confirm-delete-dialog";
 import { TwoFactorSetupDetails } from "@/components/two-factor-setup-details";
 import { useAuthSession } from "@/hooks/use-auth-session";
@@ -32,12 +34,14 @@ import {
   subscribeDocumentIdentity,
 } from "@/lib/document-identity";
 import { signOutAndLeave } from "@/lib/explicit-sign-out";
+import { setServerFieldError } from "@/lib/form-server-error";
+import { newPasswordSchema, PASSWORD_MIN_LENGTH } from "@/lib/password-policy";
 import {
   type AccountDeletionIssue,
   accountDeletionIssue,
   hasRecentDeletionProof,
 } from "@/utils/account-deletion";
-import { codeFailureMessage, friendly } from "@/utils/friendly-error";
+import { authRequestFailure, friendly, isCodeRejection } from "@/utils/friendly-error";
 import { orpc } from "@/utils/orpc";
 import { resolvePasswordChangeErrorMessage } from "@/utils/password-change-error";
 
@@ -302,7 +306,7 @@ function PasswordCardSkeleton() {
 }
 
 function ChangePasswordCard() {
-  const { t } = useTranslation(["settings", "validation"]);
+  const { t } = useTranslation(["settings", "validation", "auth"]);
 
   const form = useForm({
     defaultValues: {
@@ -314,7 +318,7 @@ function ChangePasswordCard() {
       onSubmit: z
         .object({
           currentPassword: z.string().min(1),
-          newPassword: z.string().min(12).max(128),
+          newPassword: newPasswordSchema(),
           confirmPassword: z.string().min(1),
         })
         .refine((values) => values.newPassword === values.confirmPassword, {
@@ -331,6 +335,14 @@ function ChangePasswordCard() {
         });
 
         if (result.error) {
+          if (result.error.code === "INVALID_PASSWORD") {
+            setServerFieldError(
+              form,
+              "currentPassword",
+              t("settings:security.currentPasswordMismatch"),
+            );
+            return;
+          }
           toast.error(resolvePasswordChangeErrorMessage(result.error, t));
           return;
         }
@@ -378,6 +390,7 @@ function ChangePasswordCard() {
               <TextField
                 field={field}
                 label={t("settings:security.newPasswordLabel")}
+                description={t("auth:fields.passwordRule", { min: PASSWORD_MIN_LENGTH })}
                 type="password"
                 autoComplete="new-password"
                 inputClassName="autofill:shadow-[inset_0_0_0px_1000px_var(--color-background)]"
@@ -427,11 +440,33 @@ function Enable2FASection() {
   const [totpURI, setTotpURI] = useState("");
   const [backupCodes, setBackupCodes] = useState<string[]>([]);
   const [verifyCode, setVerifyCode] = useState("");
+  const [passwordError, setPasswordError] = useState<string | null>(null);
+  const [codeError, setCodeError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
+  const passwordInput = useRef<HTMLInputElement>(null);
+  const codeInput = useRef<HTMLInputElement>(null);
   const { t } = useTranslation(["settings", "auth", "common"]);
+  // Only for the SSO-only passwordless hint; while it loads the hint stays hidden.
+  const { data: appConfig } = useQuery(orpc.appConfig.queryOptions());
+
+  /** Cancel at any step: back to the Enable button, nothing kept. */
+  const cancel = () => {
+    setStep("idle");
+    setPassword("");
+    setPasswordError(null);
+    setVerifyCode("");
+    setCodeError(null);
+    // The secret was never confirmed; enabling again asks for a new one.
+    setTotpURI("");
+    setBackupCodes([]);
+  };
 
   const handleEnable = async () => {
+    // Enter and the button both call this; a second call mid-flight would
+    // start a second enrollment and replace the secret being shown.
+    if (isLoading) return;
     setIsLoading(true);
+    setPasswordError(null);
     try {
       const result = await authClient.twoFactor.enable({
         password,
@@ -439,11 +474,13 @@ function Enable2FASection() {
       });
       if (result.error) {
         console.error("[settings.security.twoFactor.enable]", result.error);
-        toast.error(
-          result.error.code === "INVALID_PASSWORD"
-            ? t("settings:security.currentPasswordMismatch")
-            : friendly(result.error, t("settings:security.couldNotStartSetup")),
-        );
+        if (result.error.code === "INVALID_PASSWORD") {
+          setPasswordError(t("auth:errors.invalidPassword"));
+          passwordInput.current?.focus();
+          passwordInput.current?.select();
+          return;
+        }
+        toast.error(friendly(result.error, t("settings:security.couldNotStartSetup")));
         return;
       }
       if (result.data?.method !== "totp") {
@@ -462,17 +499,26 @@ function Enable2FASection() {
     }
   };
 
+  const rejectCode = () => {
+    setCodeError(t("auth:errors.invalidTotp"));
+    codeInput.current?.focus();
+    codeInput.current?.select();
+  };
+
   const handleVerify = async () => {
+    if (isLoading) return;
     setIsLoading(true);
+    setCodeError(null);
     try {
       const result = await authClient.twoFactor.verifyTotp({
         code: verifyCode,
       });
       if (result.error) {
         console.error("[settings.security.twoFactor.verifyTotp]", result.error);
-        // "That code didn't work" only when the code itself was rejected; the
-        // typed code stays for a retry either way.
-        toast.error(codeFailureMessage(result.error, t("auth:errors.invalidTotp")));
+        // Only a wrong code goes under the field; a rate limit or a server
+        // failure is not the code's fault, and the same code can be resent.
+        if (isCodeRejection(result.error)) rejectCode();
+        else toast.error(authRequestFailure(result.error));
         return;
       }
       toast.success(t("settings:security.enabledSuccess"));
@@ -481,11 +527,17 @@ function Enable2FASection() {
       // The request itself failed (offline, server unreachable): the code was
       // never checked.
       console.error("[settings.security.twoFactor.verifyTotp]", err);
-      toast.error(codeFailureMessage(err, t("auth:errors.invalidTotp")));
+      toast.error(authRequestFailure(err));
     } finally {
       setIsLoading(false);
     }
   };
+
+  const cancelButton = (
+    <Button className="min-h-[44px]" variant="ghost" disabled={isLoading} onClick={cancel}>
+      {t("common:actions.cancel")}
+    </Button>
+  );
 
   if (step === "idle") {
     return (
@@ -498,30 +550,24 @@ function Enable2FASection() {
   if (step === "password") {
     return (
       <div className="space-y-4 max-w-sm">
-        <p className="text-sm text-muted-foreground">
-          {t("settings:security.confirmPasswordPrompt")}
-        </p>
-        <p className="text-sm text-muted-foreground">{t("auth:twoFactor.passwordlessPrompt")}</p>
-        <div className="space-y-2">
-          <Label htmlFor="confirm-password">{t("auth:fields.password")}</Label>
-          <Input
-            id="confirm-password"
-            type="password"
-            autoComplete="current-password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") handleEnable();
-            }}
-          />
-        </div>
+        <TwoFactorPasswordConfirm
+          id="confirm-password"
+          prompt={t("settings:security.confirmPasswordPrompt")}
+          ssoEnabled={appConfig?.ssoEnabled === true}
+          password={password}
+          error={passwordError}
+          inputRef={passwordInput}
+          onPasswordChange={(value) => {
+            setPassword(value);
+            setPasswordError(null);
+          }}
+          onSubmit={handleEnable}
+        />
         <div className="flex gap-2">
           <Button className="min-h-[44px]" onClick={handleEnable} disabled={isLoading}>
             {isLoading ? t("auth:twoFactor.settingUp") : t("auth:twoFactor.continue")}
           </Button>
-          <Button className="min-h-[44px]" variant="ghost" onClick={() => setStep("idle")}>
-            {t("common:actions.cancel")}
-          </Button>
+          {cancelButton}
         </div>
       </div>
     );
@@ -538,9 +584,12 @@ function Enable2FASection() {
           totpURI={totpURI}
         />
 
-        <Button className="min-h-[44px]" onClick={() => setStep("verify")}>
-          {t("settings:security.savedBackupCodes")}
-        </Button>
+        <div className="flex gap-2">
+          <Button className="min-h-[44px]" onClick={() => setStep("verify")}>
+            {t("settings:security.savedBackupCodes")}
+          </Button>
+          {cancelButton}
+        </div>
       </div>
     );
   }
@@ -548,29 +597,28 @@ function Enable2FASection() {
   return (
     <div className="space-y-4 max-w-sm">
       <p className="text-sm text-muted-foreground">{t("settings:security.verifyPrompt")}</p>
-      <div className="space-y-2">
-        <Label htmlFor="setup-verify-code">{t("auth:fields.verificationCode")}</Label>
-        <Input
-          id="setup-verify-code"
-          placeholder="000000"
-          value={verifyCode}
-          onChange={(e) => setVerifyCode(e.target.value)}
-          inputMode="numeric"
-          autoComplete="one-time-code"
-          maxLength={6}
-          className="text-center text-lg tracking-widest"
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && verifyCode.length === 6) handleVerify();
-          }}
-        />
+      <OneTimeCodeField
+        id="setup-verify-code"
+        label={t("auth:fields.verificationCode")}
+        value={verifyCode}
+        error={codeError}
+        inputRef={codeInput}
+        onValueChange={(value) => {
+          setVerifyCode(value);
+          setCodeError(null);
+        }}
+        onComplete={handleVerify}
+      />
+      <div className="flex gap-2">
+        <Button
+          className="min-h-[44px]"
+          onClick={handleVerify}
+          disabled={verifyCode.length !== ONE_TIME_CODE_LENGTH || isLoading}
+        >
+          {isLoading ? t("auth:twoFactor.verifying") : t("settings:security.verifyAndEnable")}
+        </Button>
+        {cancelButton}
       </div>
-      <Button
-        className="min-h-[44px]"
-        onClick={handleVerify}
-        disabled={verifyCode.length !== 6 || isLoading}
-      >
-        {isLoading ? t("auth:twoFactor.verifying") : t("settings:security.verifyAndEnable")}
-      </Button>
     </div>
   );
 }
@@ -580,8 +628,13 @@ function Disable2FASection() {
   const [password, setPassword] = useState("");
   const [isLoading, setIsLoading] = useState(false);
   const { t } = useTranslation(["settings", "auth", "common"]);
+  const { data: appConfig } = useQuery(orpc.appConfig.queryOptions());
+  const ssoEnabled = appConfig?.ssoEnabled === true;
 
   const handleDisable = async () => {
+    // Enter reaches this without the button's `disabled` check; allow empty
+    // passwords when SSO is enabled so passwordless SSO accounts can disable 2FA.
+    if (isLoading || (!password && !ssoEnabled)) return;
     setIsLoading(true);
     try {
       const result = await authClient.twoFactor.disable({
@@ -635,11 +688,19 @@ function Disable2FASection() {
           className="min-h-[44px]"
           variant="destructive"
           onClick={handleDisable}
-          disabled={!password || isLoading}
+          disabled={(!password && !ssoEnabled) || isLoading}
         >
           {isLoading ? t("settings:security.disabling") : t("settings:security.disable")}
         </Button>
-        <Button className="min-h-[44px]" variant="ghost" onClick={() => setShowConfirm(false)}>
+        <Button
+          className="min-h-[44px]"
+          variant="ghost"
+          disabled={isLoading}
+          onClick={() => {
+            setPassword("");
+            setShowConfirm(false);
+          }}
+        >
           {t("common:actions.cancel")}
         </Button>
       </div>
