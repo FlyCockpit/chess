@@ -6,23 +6,36 @@
  *
  * - `open`: anyone can create an account (`SIGNUP_ENABLED=true`).
  * - `bootstrap`: sign-up is closed except for the addresses in `ADMIN_EMAILS`,
- *   which become administrators, and no administrator exists yet (`appConfig`
- *   turns the flag off once one does). The visitor is almost certainly the
- *   operator, so the landing page leads with "Set up this server".
+ *   which become administrators via email-verified `/signup` (SMTP enabled),
+ *   and no administrator exists yet.
+ * - `setup`: no administrator exists yet and the server is ready for the
+ *   browser `/$lang/setup` flow using the one-time `[bootstrap]` log token
+ *   (no SMTP or CLI required).
  * - `closed`: invite-only; an administrator creates accounts.
  * - `sso`: `FORCE_SSO`; the identity provider is the only way in, and the SSO
  *   sign-in page keeps its own copy.
  */
-export type SignupMode = "open" | "bootstrap" | "closed" | "sso";
+export type BootstrapSetupState = "available" | "expired" | null;
+export type SignupMode = "open" | "bootstrap" | "setup" | "closed" | "sso";
 
 type SignupConfig = {
   forceSso?: boolean;
   signupEnabled?: boolean;
   adminBootstrapSignupEnabled?: boolean;
+  bootstrapSetupState?: BootstrapSetupState;
+  emailEnabled?: boolean;
 };
 
 export function signupMode(config: SignupConfig): SignupMode {
   if (config.forceSso === true) return "sso";
+  const hasBootSetup =
+    config.bootstrapSetupState === "available" || config.bootstrapSetupState === "expired";
+  if (
+    hasBootSetup &&
+    !(config.adminBootstrapSignupEnabled === true && config.emailEnabled === true)
+  ) {
+    return "setup";
+  }
   if (config.signupEnabled === true) return "open";
   if (config.adminBootstrapSignupEnabled === true) return "bootstrap";
   return "closed";

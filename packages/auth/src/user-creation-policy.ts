@@ -27,6 +27,26 @@ const userCreationModeStorage = new AsyncLocalStorage<UserCreationGrant>();
 export const SIGNUP_DISABLED_MESSAGE =
   "Sign-up is currently disabled. Contact an admin if you need access.";
 
+/**
+ * Advisory-lock key serializing first-admin bootstrap issuance/claims
+ * (`packages/api/src/lib/admin-bootstrap.ts`) with Better-Auth admin user
+ * creation (`packages/auth/src/credential-setup-adapter.ts`).
+ */
+export const BOOTSTRAP_LOCK_KEY = "setup-key:first-admin";
+
+/** Verification-row prefix of a `SETUP_KEY` first-admin setup link (`setup-admin:<sha256>`). */
+export const SETUP_TOKEN_PREFIX = "setup-admin:";
+
+/**
+ * Singleton `Verification.identifier` holding the SHA-256 digest of the
+ * boot-log one-time first-admin bootstrap token (never stored in plaintext).
+ * Shared between `packages/api/src/lib/admin-bootstrap.ts` (issuance + claim),
+ * `packages/auth/src/credential-setup-adapter.ts` (atomic lock + cleanup on
+ * Better-Auth admin creation), and `packages/auth/src/index.ts` (defense-in-depth
+ * hook cleanup).
+ */
+export const BOOTSTRAP_TOKEN_IDENTIFIER = "bootstrap-admin:active";
+
 // Pure signup-disabled decision: returns the rejection message when user
 // creation is blocked, null when it is allowed. Takes its inputs as params
 // (instead of reading env) so it is unit-testable without env mocking; the
@@ -107,9 +127,10 @@ function isIdpSignInPath(path: string | undefined): boolean {
  *   `data: { emailVerified: true }`) the address is unproved until the link
  *   mailed to it is used.
  *
- * Server code that writes the user table through Prisma (the SETUP_KEY
- * first-admin claim, packages/api/src/lib/admin-bootstrap.ts) does not pass
- * through here; see docs/auth-and-routing.md § Admin invites.
+ * Server code that writes the user table through Prisma (the `SETUP_KEY` and
+ * boot-log `[bootstrap]` first-admin claims in
+ * packages/api/src/lib/admin-bootstrap.ts) does not pass through here; see
+ * docs/auth-and-routing.md § Admin invites.
  */
 export function refuseUnprovedUserCreation(
   user: { emailVerified?: unknown },

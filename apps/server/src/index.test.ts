@@ -12,6 +12,8 @@ const state = vi.hoisted(() => ({
   mutate: vi.fn(() => ({ ok: true })),
   passwordPepper: {},
   syncPasswordPepper: vi.fn().mockResolvedValue(undefined),
+  issueBootstrapTokenIfNeeded: vi.fn().mockResolvedValue({ kind: "admin_exists" }),
+  adminBootstrapMarkerArgs: [] as Array<unknown[]>,
   runnerServer: {},
   runnerCreate: vi.fn(),
   runnerStop: vi.fn(async () => {}),
@@ -73,6 +75,9 @@ vi.mock("@cockpit-chess/auth/password-write-lock", () => ({
 }));
 vi.mock("@cockpit-chess/queue", () => ({ QUEUE_NAMES: {}, redisConnection: {} }));
 vi.mock("@cockpit-chess/queue/consumer-health", () => ({ hasExternalConsumer: vi.fn() }));
+vi.mock("@cockpit-chess/api/lib/admin-bootstrap", () => ({
+  issueBootstrapTokenIfNeeded: state.issueBootstrapTokenIfNeeded,
+}));
 vi.mock("@cockpit-chess/api/routers/index", async () => {
   const { adminProcedure } = await import("@cockpit-chess/api");
   return {
@@ -151,7 +156,10 @@ vi.mock("./email-recipient-limit.js", () => ({
   emailRecipientLimit: () => async (_c: Context, next: Next) => next(),
 }));
 vi.mock("./signup-gate.js", () => ({
-  adminBootstrapMarker: () => async (_c: Context, next: Next) => next(),
+  adminBootstrapMarker: (...args: unknown[]) => {
+    state.adminBootstrapMarkerArgs.push(args);
+    return async (_c: Context, next: Next) => next();
+  },
 }));
 vi.mock("./signin-failure-limit.js", () => ({
   SIGNIN_FAILURE_PATH: "/api/auth/sign-in/email",
@@ -181,6 +189,7 @@ const pepperSyncCalls = [...state.syncPasswordPepper.mock.calls];
 releasePepperSync();
 await startup;
 const runnerCreateCalls = [...state.runnerCreate.mock.calls];
+const bootstrapTokenCalls = [...state.issueBootstrapTokenIfNeeded.mock.calls];
 const transportDrains = [...state.addTransportDrain.mock.calls];
 const postHttpDrains = [...state.addPostHttpDrain.mock.calls];
 
@@ -239,6 +248,11 @@ it("awaits password pepper synchronization before listening", async () => {
   expect(pepperSyncCalls).toEqual([[prisma, state.passwordPepper]]);
   expect(listenerBeforePepperSyncCompleted).toBeUndefined();
   expect(state.fetch).toBeDefined();
+});
+
+it("initializes the boot-log first-admin token at startup and disables SMTP adminBootstrapMarker without SMTP", () => {
+  expect(bootstrapTokenCalls).toEqual([[{ forceSso: false }]]);
+  expect(state.adminBootstrapMarkerArgs).toEqual([[expect.any(Set), { enabled: false }]]);
 });
 
 it("enforces private/no-store on the real app's readiness failure and health responses", async () => {

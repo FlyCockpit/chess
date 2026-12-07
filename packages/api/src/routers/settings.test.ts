@@ -19,11 +19,18 @@ vi.mock("@cockpit-chess/db", async () => {
   return { default: db };
 });
 
-// Mock @cockpit-chess/env/server so settings.ts (ADMIN_EMAILS) and adminOr404Procedure
-// (via index.ts) can load without a real .env.
+const mockEnv = vi.hoisted(() => ({
+  SETUP_KEY: undefined as string | undefined,
+  SMTP_HOST: undefined as string | undefined,
+  SMTP_FROM: undefined as string | undefined,
+  FORCE_SSO: false,
+}));
 vi.mock("@cockpit-chess/env/server", () => ({
-  env: {} as { SETUP_KEY?: string },
+  env: mockEnv,
   ADMIN_EMAILS: new Set<string>(),
+  get FORCE_SSO() {
+    return mockEnv.FORCE_SSO;
+  },
 }));
 
 // Re-import the mocked module so we can configure return values
@@ -31,16 +38,14 @@ const { default: prisma } = await import("@cockpit-chess/db");
 
 // Re-import the mocked ADMIN_EMAILS Set so tests can mutate it. Both settings.ts
 // and this file receive the same Set instance from the vi.mock factory above.
-const { ADMIN_EMAILS: mockAdminEmails, env: mockEnv } = (await import(
-  "@cockpit-chess/env/server"
-)) as {
+const { ADMIN_EMAILS: mockAdminEmails } = (await import("@cockpit-chess/env/server")) as {
   ADMIN_EMAILS: Set<string>;
-  env: { SETUP_KEY?: string };
 };
 
 // Type-safe handle to the mocked Prisma methods
 const db = prisma as unknown as {
   $queryRaw: MockInstance;
+  verification: { findFirst: MockInstance };
   appSetting: {
     findMany: MockInstance;
     upsert: MockInstance;
@@ -201,11 +206,41 @@ describe("settingsRouter", () => {
   });
 
   describe("adminSetupStatus", () => {
-    it("reports adminMissing when no admin exists and neither bootstrap path is set", async () => {
+    beforeEach(() => {
+      mockEnv.FORCE_SSO = false;
+      mockEnv.SETUP_KEY = undefined;
+      mockEnv.SMTP_HOST = undefined;
+      mockEnv.SMTP_FROM = undefined;
+      mockAdminEmails.clear();
+      db.verification.findFirst.mockReset();
+      db.verification.findFirst.mockResolvedValue(null);
+    });
+
+    it("reports adminMissing when no admin exists and no bootstrap path or active boot token is present", async () => {
       db.$queryRaw.mockResolvedValueOnce([{ exists: false }]);
       const client = createRouterClient(settingsRouter, { context: buildContext() });
 
       expect(await client.adminSetupStatus()).toEqual({ adminMissing: true });
+    });
+
+    it("is quiet while an unexpired [bootstrap] token is available and FORCE_SSO is off", async () => {
+      db.$queryRaw.mockResolvedValueOnce([{ exists: false }]);
+      db.verification.findFirst.mockResolvedValueOnce({ id: "v-boot" });
+      const client = createRouterClient(settingsRouter, { context: buildContext() });
+
+      expect(await client.adminSetupStatus()).toEqual({ adminMissing: false });
+    });
+
+    it("reports adminMissing under FORCE_SSO when no admin exists even if env or a token exists", async () => {
+      mockEnv.FORCE_SSO = true;
+      mockEnv.SETUP_KEY = "k".repeat(32);
+      mockAdminEmails.add("admin@example.com");
+      db.$queryRaw.mockResolvedValueOnce([{ exists: false }]);
+      db.verification.findFirst.mockResolvedValueOnce({ id: "v-boot" });
+      const client = createRouterClient(settingsRouter, { context: buildContext() });
+
+      expect(await client.adminSetupStatus()).toEqual({ adminMissing: true });
+      expect(db.verification.findFirst).not.toHaveBeenCalled();
     });
 
     it("is quiet once an admin exists, even with ADMIN_EMAILS and SETUP_KEY cleared", async () => {
@@ -215,12 +250,29 @@ describe("settingsRouter", () => {
       expect(await client.adminSetupStatus()).toEqual({ adminMissing: false });
     });
 
-    it("is quiet without a DB read while ADMIN_EMAILS has entries", async () => {
+    it("is quiet without a DB read while ADMIN_EMAILS has entries and SMTP is configured", async () => {
       mockAdminEmails.add("admin@example.com");
+      mockEnv.SMTP_HOST = "smtp.example.com";
+      mockEnv.SMTP_FROM = "App <no-reply@example.com>";
       const client = createRouterClient(settingsRouter, { context: buildContext() });
 
       expect(await client.adminSetupStatus()).toEqual({ adminMissing: false });
       expect(db.$queryRaw).not.toHaveBeenCalled();
+    });
+
+    it("falls through to boot-token status when ADMIN_EMAILS is set without SMTP", async () => {
+      mockAdminEmails.add("admin@example.com");
+      const client = createRouterClient(settingsRouter, { context: buildContext() });
+
+      // Active boot token: setup is available, no lockout warning.
+      db.$queryRaw.mockResolvedValueOnce([{ exists: false }]);
+      db.verification.findFirst.mockResolvedValueOnce({ id: "v-boot" });
+      expect(await client.adminSetupStatus()).toEqual({ adminMissing: false });
+
+      // Expired/absent boot token without SMTP: no setup path currently active.
+      db.$queryRaw.mockResolvedValueOnce([{ exists: false }]);
+      db.verification.findFirst.mockResolvedValueOnce(null);
+      expect(await client.adminSetupStatus()).toEqual({ adminMissing: true });
     });
 
     it("is quiet without a DB read while SETUP_KEY is set", async () => {

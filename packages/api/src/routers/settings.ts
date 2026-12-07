@@ -1,11 +1,11 @@
 import prisma from "@cockpit-chess/db";
-import { ADMIN_EMAILS, env } from "@cockpit-chess/env/server";
+import { ADMIN_EMAILS, env, FORCE_SSO } from "@cockpit-chess/env/server";
 import { ORPCError } from "@orpc/server";
 import { z } from "zod";
 
 import { adminOr404Procedure, authenticatedProcedure, protectedProcedure } from "../index";
 import { requestAccountDeletion } from "../lib/account-deletion";
-import { adminUserExists } from "../lib/admin-presence";
+import { adminUserExists, hasActiveBootstrapToken } from "../lib/admin-presence";
 import { createProcedureBudget } from "../lib/procedure-budget";
 import {
   FORCE_2FA_SETTING_KEYS,
@@ -51,15 +51,19 @@ export const settingsRouter = {
 
   /**
    * Returns admin-setup status so the client can render a prominent warning
-   * banner when no administrator exists and nothing is configured that could
-   * create one: ADMIN_EMAILS is empty and SETUP_KEY is unset. Once any admin
-   * exists the answer is false without regard to either variable — clearing
-   * both after setup is the expected state. Authenticated so the banner only
-   * shows to logged-in users.
+   * banner when no administrator exists and no first-admin bootstrap path is
+   * currently active (neither `ADMIN_EMAILS`, `SETUP_KEY`, nor an active
+   * `[bootstrap]` boot-log token with `FORCE_SSO` off). Once any admin exists
+   * the answer is false without regard to env variables — clearing them after
+   * setup is the expected state. Authenticated so the banner only shows to
+   * logged-in users.
    */
   adminSetupStatus: authenticatedProcedure.handler(async () => {
-    if (ADMIN_EMAILS.size > 0 || env.SETUP_KEY) return { adminMissing: false };
-    return { adminMissing: !(await adminUserExists()) };
+    const emailBootstrapActive = ADMIN_EMAILS.size > 0 && Boolean(env.SMTP_HOST && env.SMTP_FROM);
+    if (!FORCE_SSO && (emailBootstrapActive || env.SETUP_KEY)) return { adminMissing: false };
+    if (await adminUserExists()) return { adminMissing: false };
+    if (!FORCE_SSO && (await hasActiveBootstrapToken())) return { adminMissing: false };
+    return { adminMissing: true };
   }),
 
   /**

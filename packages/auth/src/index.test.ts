@@ -311,6 +311,7 @@ type CapturedOptions = {
           user: Record<string, unknown>,
           context: { path?: string } | null,
         ) => Promise<unknown>;
+        after?: (user: Record<string, unknown>) => Promise<void>;
       };
       [key: string]: unknown;
     };
@@ -999,6 +1000,32 @@ describe("Better-Auth config", () => {
     } finally {
       envState.signupEnabled = true;
     }
+  });
+
+  it("purges the boot-log bootstrap token only when an admin user is created", async () => {
+    const afterCreate = options.databaseHooks?.user?.create?.after;
+    if (!afterCreate) throw new Error("user create after hook missing");
+    const { BOOTSTRAP_TOKEN_IDENTIFIER, SETUP_TOKEN_PREFIX } = await import(
+      "./user-creation-policy"
+    );
+
+    prismaStub.verification.deleteMany.mockClear();
+    await afterCreate({ id: "u-regular", role: "user" });
+    expect(prismaStub.verification.deleteMany).not.toHaveBeenCalled();
+
+    await afterCreate({ id: "u-admin", role: "admin" });
+    expect(prismaStub.verification.deleteMany).toHaveBeenCalledWith({
+      where: { identifier: BOOTSTRAP_TOKEN_IDENTIFIER },
+    });
+    expect(prismaStub.verification.deleteMany).toHaveBeenCalledWith({
+      where: { identifier: { startsWith: SETUP_TOKEN_PREFIX } },
+    });
+
+    prismaStub.verification.deleteMany.mockClear();
+    prismaStub.verification.deleteMany.mockImplementationOnce(() => {
+      throw new Error("transient db error");
+    });
+    await expect(afterCreate({ id: "u-admin-2", role: "admin" })).resolves.toBeUndefined();
   });
 
   it("revokes CLI credentials after a password change that signed out other devices", async () => {

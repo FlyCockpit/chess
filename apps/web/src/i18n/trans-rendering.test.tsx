@@ -47,7 +47,7 @@ describe("<Trans> components-prop rendering", () => {
     );
 
     expect(html).toBe(
-      'Nobody can become an admin on this deploy. Set <code class="font-mono">SETUP_KEY</code> and run <code class="font-mono">pnpm deploy:generate-admin</code> to create the first admin, or set <code class="font-mono">ADMIN_EMAILS</code>, then restart the server. See your deployment docs for details.',
+      'No administrator has been created yet. Restart the server and use the <code class="font-mono">[bootstrap]</code> token from the server logs on <code class="font-mono">/en-US/setup</code> (with <code class="font-mono">FORCE_SSO</code> off), set <code class="font-mono">SETUP_KEY</code> and run <code class="font-mono">pnpm deploy:generate-admin</code>, or set <code class="font-mono">ADMIN_EMAILS</code> with SMTP. See your deployment docs for details.',
     );
   });
 

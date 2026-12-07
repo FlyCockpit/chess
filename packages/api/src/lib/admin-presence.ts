@@ -1,5 +1,6 @@
 import { isUserBanned } from "@cockpit-chess/auth/ban";
 import { hasRole } from "@cockpit-chess/auth/roles";
+import { BOOTSTRAP_TOKEN_IDENTIFIER } from "@cockpit-chess/auth/user-creation-policy";
 import prisma, { type Prisma } from "@cockpit-chess/db";
 import { ORPCError } from "@orpc/server";
 import type { CredentialKind } from "../context";
@@ -31,6 +32,16 @@ export async function adminUserExists(
         )
     ) AS "exists"`;
   return rows[0]?.exists === true;
+}
+
+/** Whether an unexpired boot-log `[bootstrap]` token currently exists. */
+export async function hasActiveBootstrapToken(now = new Date()): Promise<boolean> {
+  const row = await prisma.verification.findFirst({
+    where: { identifier: BOOTSTRAP_TOKEN_IDENTIFIER, expiresAt: { gt: now } },
+    orderBy: { createdAt: "desc" },
+    select: { id: true },
+  });
+  return row !== null;
 }
 
 /**

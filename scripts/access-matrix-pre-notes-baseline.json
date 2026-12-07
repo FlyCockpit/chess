@@ -12,6 +12,7 @@
   "settings.setupKeyStatus": "admin",
   "settings.update": "admin",
   "setup.claimFirstAdmin": "public",
+  "setup.bootstrapFirstAdmin": "public",
   "queue.backupStatus": "admin",
   "queue.getJob": "admin",
   "queue.listFailed": "admin",

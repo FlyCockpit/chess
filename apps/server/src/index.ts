@@ -8,6 +8,7 @@ import {
   type CredentialKind,
   createContext,
 } from "@cockpit-chess/api/context";
+import { issueBootstrapTokenIfNeeded } from "@cockpit-chess/api/lib/admin-bootstrap";
 import { retryableBusyInterceptor } from "@cockpit-chess/api/lib/owner-busy";
 import { appRouter } from "@cockpit-chess/api/routers/index";
 import {
@@ -338,7 +339,14 @@ registerSeoRoutes(app);
 // which emails are admins, so it was removed. SSO/JIT creation is likewise
 // blocked in that hook; existing SSO users can still sign in because no user
 // is created for them. Do NOT re-add an email-based early reject here.
-app.use("/api/auth/sign-up/email", adminBootstrapMarker(ADMIN_EMAILS));
+// Only active when SMTP is configured: without SMTP an email/password signup
+// cannot complete email verification, and leaving the marker on would let an
+// unauthenticated caller who knows an ADMIN_EMAILS address pre-create an
+// unverified admin row and purge the boot-log `[bootstrap]` token.
+app.use(
+  "/api/auth/sign-up/email",
+  adminBootstrapMarker(ADMIN_EMAILS, { enabled: Boolean(env.SMTP_HOST && env.SMTP_FROM) }),
+);
 
 // Signup-specific rate limiter — stricter than the general auth limiter.
 // Must be mounted BEFORE the general authLimiter so signup traffic is throttled
@@ -730,6 +738,18 @@ if (env.NODE_ENV === "production") {
 }
 
 await syncPasswordPepper(prisma, passwordPepper);
+
+// First-admin bootstrap: when no administrator exists (and FORCE_SSO is off),
+// issue a short-lived one-time token (stored as SHA-256 digest only) and print
+// it once under `[bootstrap]` for the browser `/setup` flow.
+try {
+  await issueBootstrapTokenIfNeeded({ forceSso: FORCE_SSO });
+} catch (err) {
+  const errLabel = err instanceof Error ? err.name : typeof err;
+  console.error(
+    `[bootstrap] Could not initialize first-admin setup token (${errLabel}); restart once the database is reachable.`,
+  );
+}
 
 await lifecycle.start((onListening) =>
   serve(

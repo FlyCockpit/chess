@@ -20,7 +20,13 @@ import {
   RESET_PASSWORD_IDENTIFIER_PREFIX,
 } from "./set-password-link-lock.js";
 import { clearPendingInvitePassword } from "./sso-invite-activation.js";
-import { authorizeAdminInvite, getAllowedUserCreationMode } from "./user-creation-policy.js";
+import {
+  authorizeAdminInvite,
+  BOOTSTRAP_LOCK_KEY,
+  BOOTSTRAP_TOKEN_IDENTIFIER,
+  getAllowedUserCreationMode,
+  SETUP_TOKEN_PREFIX,
+} from "./user-creation-policy.js";
 
 type Adapter = ReturnType<ReturnType<typeof prismaAdapter>>;
 
@@ -405,11 +411,49 @@ export function createCredentialSetupAdapter(database = prisma) {
             getAllowedUserCreationMode() === "admin-invite"
           ) {
             if (tx) throw new Error("Admin invite cannot nest inside a reset transaction");
+            const creatingAdmin = isAdminRole(
+              typeof args.data.role === "string" ? args.data.role : null,
+            );
             return withLockSlot(() =>
               database.$transaction(
                 async (client) => {
                   await authorizeAdminInvite(client);
-                  return make(client).create<T, R>(args);
+                  const result = await make(client).create<T, R>(args);
+                  if (creatingAdmin) {
+                    await client.verification.deleteMany({
+                      where: { identifier: BOOTSTRAP_TOKEN_IDENTIFIER },
+                    });
+                    await client.verification.deleteMany({
+                      where: { identifier: { startsWith: SETUP_TOKEN_PREFIX } },
+                    });
+                  }
+                  return result;
+                },
+                { isolationLevel: "ReadCommitted", timeout: 20_000 },
+              ),
+            );
+          }
+          if (
+            args.model.toLowerCase() === "user" &&
+            isAdminRole(typeof args.data.role === "string" ? args.data.role : null)
+          ) {
+            if (tx) throw new Error("Admin user creation cannot nest inside a reset transaction");
+            // Serialize Better-Auth admin creation (e.g. SMTP ADMIN_EMAILS
+            // signup) with first-admin bootstrap issuance/claims so a racing
+            // `[bootstrap]` or `SETUP_KEY` claim always sees either the
+            // committed admin row (and deleted tokens) or finishes first.
+            return withLockSlot(() =>
+              database.$transaction(
+                async (client) => {
+                  await client.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${BOOTSTRAP_LOCK_KEY}))`;
+                  const result = await make(client).create<T, R>(args);
+                  await client.verification.deleteMany({
+                    where: { identifier: BOOTSTRAP_TOKEN_IDENTIFIER },
+                  });
+                  await client.verification.deleteMany({
+                    where: { identifier: { startsWith: SETUP_TOKEN_PREFIX } },
+                  });
+                  return result;
                 },
                 { isolationLevel: "ReadCommitted", timeout: 20_000 },
               ),

@@ -82,7 +82,7 @@
   },
   "setupBanner": {
     "title": "No administrator account yet",
-    "message": "Nobody can become an admin on this deploy. Set <0>SETUP_KEY</0> and run <0>pnpm deploy:generate-admin</0> to create the first admin, or set <0>ADMIN_EMAILS</0>, then restart the server. See your deployment docs for details.",
+    "message": "No administrator has been created yet. Restart the server and use the <0>[bootstrap]</0> token from the server logs on <0>/en-US/setup</0> (with <0>FORCE_SSO</0> off), set <0>SETUP_KEY</0> and run <0>pnpm deploy:generate-admin</0>, or set <0>ADMIN_EMAILS</0> with SMTP. See your deployment docs for details.",
     "errorTitle": "Could not verify admin setup",
     "errorMessage": "The app could not check whether administrators are configured. Review the server logs before publishing.",
     "retry": "Retry"

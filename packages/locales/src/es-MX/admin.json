@@ -102,7 +102,7 @@
   },
   "setupBanner": {
     "title": "Aún no hay cuenta de administrador",
-    "message": "Nadie puede convertirse en administrador en esta implementación. Establece <0>SETUP_KEY</0> y ejecuta <0>pnpm deploy:generate-admin</0> para crear el primer administrador, o establece <0>ADMIN_EMAILS</0>, y luego reinicia el servidor. Consulta la documentación de tu implementación para más detalles.",
+    "message": "Todavía no se ha creado ningún administrador. Reinicia el servidor y usa el token <0>[bootstrap]</0> de los registros del servidor en <0>/es-MX/setup</0> (con <0>FORCE_SSO</0> desactivado), establece <0>SETUP_KEY</0> y ejecuta <0>pnpm deploy:generate-admin</0>, o establece <0>ADMIN_EMAILS</0> con SMTP. Consulta la documentación de tu implementación para más detalles.",
     "errorTitle": "No se pudo verificar la configuración de administradores",
     "errorMessage": "La app no pudo comprobar si hay administradores configurados. Revisa los registros del servidor antes de publicar.",
     "retry": "Reintentar"

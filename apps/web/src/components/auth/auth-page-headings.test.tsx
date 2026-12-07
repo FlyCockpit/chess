@@ -130,6 +130,18 @@ function h1s(html: string): string[] {
 
 const OPEN = { signupEnabled: true, adminBootstrapSignupEnabled: false, emailEnabled: true };
 const BOOTSTRAP = { signupEnabled: false, adminBootstrapSignupEnabled: true, emailEnabled: true };
+const BOOTSTRAP_SMTP_AND_TOKEN = {
+  signupEnabled: false,
+  adminBootstrapSignupEnabled: true,
+  bootstrapSetupState: "available" as const,
+  emailEnabled: true,
+};
+const SETUP_NO_SMTP = {
+  signupEnabled: false,
+  adminBootstrapSignupEnabled: false,
+  bootstrapSetupState: "available" as const,
+  emailEnabled: false,
+};
 const CLOSED = { signupEnabled: false, adminBootstrapSignupEnabled: false, emailEnabled: true };
 const FORCE_SSO = {
   signupEnabled: true,
@@ -269,6 +281,15 @@ describe("sign-in and /signup modes", () => {
         .map((l) => l.text),
     ).toEqual([enAuth.signupMode.setupHint]);
 
+    fixture.config = SETUP_NO_SMTP;
+    const setupLoginHtml = render(<Page />);
+    expect(
+      links(setupLoginHtml)
+        .filter((l) => l.to === "/$lang/setup")
+        .map((l) => l.text),
+    ).toEqual([enAuth.signupMode.setupHint]);
+    expect(links(setupLoginHtml).filter((l) => l.to === "/$lang/signup")).toEqual([]);
+
     fixture.config = CLOSED;
     const closedHtml = render(<Page />);
     expect(links(closedHtml).filter((l) => l.to === "/$lang/signup")).toEqual([]);
@@ -298,6 +319,25 @@ describe("sign-in and /signup modes", () => {
     expect(bootHtml).toContain(enAuth.signupMode.setupTitle);
     expect(bootHtml).toContain(enAuth.signupMode.setupOthers);
     expect(bootHtml).toContain('name="password"');
+
+    fixture.config = BOOTSTRAP_SMTP_AND_TOKEN;
+    const bootTokenHtml = render(<Page />);
+    expect(bootTokenHtml).toContain(enAuth.signupMode.setupTitle);
+    expect(
+      links(bootTokenHtml)
+        .filter((l) => l.to === "/$lang/setup")
+        .map((l) => l.text),
+    ).toEqual([enAuth.signupMode.setupLogTokenLink]);
+
+    fixture.config = SETUP_NO_SMTP;
+    const setupSignupHtml = render(<Page />);
+    expect(setupSignupHtml).toContain(enAuth.bootstrapSetup.title);
+    expect(
+      links(setupSignupHtml)
+        .filter((l) => l.to === "/$lang/setup")
+        .map((l) => l.text),
+    ).toEqual([enAuth.bootstrapSetup.title]);
+    expect(setupSignupHtml).not.toContain("<input");
 
     fixture.config = CLOSED;
     const closedHtml = render(<Page />);

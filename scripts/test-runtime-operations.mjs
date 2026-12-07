@@ -2156,10 +2156,374 @@ async function chessAdmissionCheck() {
   }
 }
 
+/**
+ * Real Postgres + Redis integration check for the boot-log `[bootstrap]` token
+ * first-admin flow (`packages/api/src/lib/admin-bootstrap.ts` +
+ * `packages/api/src/routers/setup.ts`):
+ *   - Fresh DB issues one token, stores ONLY its SHA-256 hex digest (never
+ *     plaintext), and prints `[bootstrap]` lines once.
+ *   - Wrong token is refused; Redis rate limiter blocks 6th attempt from one IP;
+ *     concurrent valid claims create at most ONE admin under the advisory lock;
+ *     replaying the spent token is refused.
+ *   - Rebooting after an admin exists issues NO token and prints nothing.
+ *   - Better-Auth admin creation serializes under `BOOTSTRAP_LOCK_KEY` and
+ *     atomically deletes both `[bootstrap]` and `setup-admin:*` tokens.
+ */
+async function bootstrapTokenIntegrationCheck() {
+  const apiRequire = createRequire(new URL("../packages/api/package.json", import.meta.url));
+  const [
+    {
+      BOOTSTRAP_TOKEN_IDENTIFIER,
+      SETUP_TOKEN_PREFIX,
+      bootstrapFirstAdmin,
+      claimBootstrapAdmin,
+      claimFirstAdmin,
+      hasActiveBootstrapToken,
+      issueBootstrapTokenIfNeeded,
+    },
+    { setupRouter },
+    { createRouterClient },
+    { auth },
+    { withPasswordSignInFence },
+    { BOOTSTRAP_LOCK_KEY },
+    { loadPg },
+    { default: prisma },
+    queues,
+  ] = await Promise.all([
+    import("../packages/api/src/lib/admin-bootstrap.ts"),
+    import("../packages/api/src/routers/setup.ts"),
+    import(apiRequire.resolve("@orpc/server")),
+    import("../packages/auth/src/index.ts"),
+    import("../packages/auth/src/password-sign-in-fence.ts"),
+    import("../packages/auth/src/user-creation-policy.ts"),
+    import("./db/lib/prisma.mjs"),
+    import("../packages/db/src/index.ts"),
+    import("../packages/queue/src/index.ts"),
+  ]);
+  const pg = loadPg();
+  const adminPassword = "a-very-long-password-1234";
+  const firstEmail = `first-admin-${randomUUID()}@example.test`;
+  const secondEmail = `second-admin-${randomUUID()}@example.test`;
+  const malloryEmail = `mallory-${randomUUID()}@example.test`;
+  const replayEmail = `replay-${randomUUID()}@example.test`;
+  const baRaceEmail1 = `ba-race-1-${randomUUID()}@example.test`;
+  const baRaceEmail2 = `ba-race-2-${randomUUID()}@example.test`;
+  const setupLinkEmail1 = `setup-link-1-${randomUUID()}@example.test`;
+  const setupLinkEmail2 = `setup-link-2-${randomUUID()}@example.test`;
+  const raceBootEmail = `race-boot-${randomUUID()}@example.test`;
+  const rateLimitIp = `198.51.100.${Math.floor(Math.random() * 200) + 10}`;
+  try {
+    // Disposable DB starts with zero users (runs before the user-creating checks).
+    assert.equal(await prisma.user.count(), 0);
+    await prisma.verification.deleteMany({ where: { identifier: BOOTSTRAP_TOKEN_IDENTIFIER } });
+
+    const logs = [];
+    const issued = await issueBootstrapTokenIfNeeded({
+      ttlSeconds: 1800,
+      log: (line) => logs.push(line),
+    });
+    assert.equal(issued.kind, "issued");
+    assert.equal(logs.length, 1);
+    const token = /\[bootstrap\] {3}(\S+)/.exec(logs[0])?.[1];
+    assert.ok(token && token.length === 43, "printed 43-char base64url bootstrap token");
+    assert.equal(await hasActiveBootstrapToken(), true);
+
+    // Database must hold ONLY the SHA-256 hex digest, never the plaintext token.
+    const row = await prisma.verification.findFirst({
+      where: { identifier: BOOTSTRAP_TOKEN_IDENTIFIER },
+      select: { value: true, expiresAt: true },
+    });
+    assert.ok(row);
+    assert.equal(row.value, createHash("sha256").update(token, "utf8").digest("hex"));
+    assert.notEqual(row.value, token);
+
+    // Real Redis rate limiter (`rl:setup-bootstrap`): 5 invalid attempts return
+    // BOOTSTRAP_TOKEN_INVALID and the 6th from the same IP is blocked with
+    // TOO_MANY_REQUESTS, leaving the valid token intact.
+    const rpcClient = createRouterClient(setupRouter, {
+      context: { session: null, clientIp: rateLimitIp },
+    });
+    for (let attempt = 0; attempt < 5; attempt++) {
+      await assert.rejects(
+        rpcClient.bootstrapFirstAdmin({
+          token: "wrong-token",
+          name: "Mallory",
+          email: malloryEmail,
+          password: adminPassword,
+        }),
+        (error) => error?.code === "BOOTSTRAP_TOKEN_INVALID",
+        `attempt ${attempt + 1} fails with BOOTSTRAP_TOKEN_INVALID`,
+      );
+    }
+    await assert.rejects(
+      rpcClient.bootstrapFirstAdmin({
+        token: "wrong-token",
+        name: "Mallory",
+        email: malloryEmail,
+        password: adminPassword,
+      }),
+      (error) => error?.code === "TOO_MANY_REQUESTS",
+      "6th attempt from one IP is rate-limited in Redis",
+    );
+    assert.equal(await prisma.user.count(), 0);
+    assert.equal(await hasActiveBootstrapToken(), true);
+
+    // Concurrent valid claims race on the advisory lock: exactly ONE succeeds.
+    const [r1, r2] = await Promise.all([
+      claimBootstrapAdmin({
+        token,
+        name: "First Admin",
+        email: firstEmail,
+        password: adminPassword,
+        locale: "en-US",
+      }),
+      claimBootstrapAdmin({
+        token,
+        name: "Second Admin",
+        email: secondEmail,
+        password: adminPassword,
+        locale: "en-US",
+      }),
+    ]);
+    const kinds = [r1.kind, r2.kind].sort();
+    assert.deepEqual(kinds, ["claimed", "invalid_token"]);
+    assert.equal(await prisma.user.count({ where: { role: "admin", emailVerified: true } }), 1);
+    assert.equal(await hasActiveBootstrapToken(), false);
+
+    // The newly created admin can sign in immediately through real Better Auth
+    // (proving peppered password hash + emailVerified: true match Better Auth).
+    const winnerEmail = r1.kind === "claimed" ? firstEmail : secondEmail;
+    const signInReq = new Request(`${process.env.BETTER_AUTH_URL}/api/auth/sign-in/email`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: process.env.BETTER_AUTH_URL,
+      },
+      body: JSON.stringify({ email: winnerEmail, password: adminPassword }),
+    });
+    const signInResponse = await withPasswordSignInFence(signInReq, () => auth.handler(signInReq));
+    assert.equal(signInResponse.status, 200, "bootstrapped admin signs in via Better Auth");
+    const sessionCookies = signInResponse.headers
+      .getSetCookie()
+      .map((value) => value.split(";")[0])
+      .join("; ");
+    assert.ok(sessionCookies.includes("session_token="), "sign-in issues a session cookie");
+
+    // Replaying the spent token is refused.
+    const replay = await claimBootstrapAdmin({
+      token,
+      name: "Replay Admin",
+      email: replayEmail,
+      password: adminPassword,
+    });
+    assert.equal(replay.kind, "invalid_token");
+
+    // Rebooting once an admin exists prints nothing and writes no token.
+    const rebootLogs = [];
+    const reboot = await issueBootstrapTokenIfNeeded({ log: (line) => rebootLogs.push(line) });
+    assert.equal(reboot.kind, "admin_exists");
+    assert.deepEqual(rebootLogs, []);
+    assert.equal(await hasActiveBootstrapToken(), false);
+
+    // Deterministic serialization with Better-Auth admin creation:
+    // Clear the first phase's admin so we can exercise races on a fresh DB.
+    await prisma.user.deleteMany({
+      where: { email: { in: [firstEmail, secondEmail, malloryEmail, replayEmail] } },
+    });
+    assert.equal(await prisma.user.count(), 0);
+
+    const authContext = await auth.$context;
+    const baAdapter = authContext.adapter;
+
+    // A. Better-Auth admin creation blocks on BOOTSTRAP_LOCK_KEY and atomically
+    //    deletes both `[bootstrap]` and `setup-admin:*` tokens before releasing.
+    const raceLogsA = [];
+    const issuedA = await issueBootstrapTokenIfNeeded({
+      ttlSeconds: 1800,
+      log: (line) => raceLogsA.push(line),
+    });
+    assert.equal(issuedA.kind, "issued");
+    const tokenA = /\[bootstrap\] {3}(\S+)/.exec(raceLogsA[0])?.[1];
+    assert.ok(tokenA);
+    const linkA = await bootstrapFirstAdmin(setupLinkEmail1, { ttlSeconds: 1800 });
+    assert.equal(linkA.kind, "ready");
+    const setupTokenA = new URL(linkA.url).searchParams.get("token");
+    assert.ok(setupTokenA);
+
+    const holder = new pg.Client({ connectionString: process.env.DATABASE_URL });
+    const observer = new pg.Client({ connectionString: process.env.DATABASE_URL });
+    await holder.connect();
+    await observer.connect();
+    let baCreatePending;
+    try {
+      await holder.query("BEGIN");
+      await holder.query("SELECT pg_advisory_xact_lock(hashtext($1))", [BOOTSTRAP_LOCK_KEY]);
+      baCreatePending = baAdapter.create({
+        model: "user",
+        data: {
+          name: "BA Serialized Admin",
+          email: baRaceEmail1,
+          emailVerified: false,
+          role: "admin",
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+      });
+      // Wait deterministically until Better Auth's adapter queues on the advisory lock.
+      let waiting = false;
+      for (let i = 0; i < 80; i++) {
+        const { rows } = await observer.query(
+          `SELECT locktype, granted FROM pg_locks WHERE locktype = 'advisory' AND NOT granted`,
+        );
+        if (rows.length > 0) {
+          waiting = true;
+          break;
+        }
+        await delay(25);
+      }
+      assert.equal(waiting, true, "Better-Auth admin creation waits on BOOTSTRAP_LOCK_KEY");
+      await holder.query("COMMIT");
+      await baCreatePending;
+    } finally {
+      await holder.query("ROLLBACK").catch(() => {});
+      await holder.end();
+      await observer.end();
+      if (baCreatePending) await Promise.allSettled([baCreatePending]);
+    }
+
+    assert.equal(await hasActiveBootstrapToken(), false);
+    assert.equal(
+      await prisma.verification.count({
+        where: { identifier: { startsWith: SETUP_TOKEN_PREFIX } },
+      }),
+      0,
+    );
+    assert.equal((await issueBootstrapTokenIfNeeded({ log: () => {} })).kind, "admin_exists");
+    assert.equal(
+      (
+        await claimBootstrapAdmin({
+          token: tokenA,
+          name: "Late Boot",
+          email: raceBootEmail,
+          password: adminPassword,
+        })
+      ).kind,
+      "invalid_token",
+    );
+    assert.equal(
+      (await claimFirstAdmin({ token: setupTokenA, newPassword: adminPassword })).kind,
+      "invalid_token",
+    );
+
+    // B. In-flight boot-token + SETUP_KEY claims that ALREADY passed pre-lock
+    //    token verification pause at password hashing while Better-Auth admin
+    //    creation commits under BOOTSTRAP_LOCK_KEY; once released, both claims
+    //    see the committed admin + purged tokens and refuse (total admins = 1).
+    await prisma.user.deleteMany({ where: { email: baRaceEmail1 } });
+    assert.equal(await prisma.user.count(), 0);
+    const raceLogsB = [];
+    await issueBootstrapTokenIfNeeded({ ttlSeconds: 1800, log: (line) => raceLogsB.push(line) });
+    const tokenB = /\[bootstrap\] {3}(\S+)/.exec(raceLogsB[0])?.[1];
+    assert.ok(tokenB);
+    const linkB = await bootstrapFirstAdmin(setupLinkEmail2, { ttlSeconds: 1800 });
+    assert.equal(linkB.kind, "ready");
+    const setupTokenB = new URL(linkB.url).searchParams.get("token");
+    assert.ok(setupTokenB);
+
+    const originalHash = authContext.password.hash;
+    let pausedCount = 0;
+    let bothPaused;
+    const allPaused = new Promise((done) => {
+      bothPaused = done;
+    });
+    let releaseHash;
+    const hashReleased = new Promise((done) => {
+      releaseHash = done;
+    });
+    authContext.password.hash = async (pw) => {
+      pausedCount += 1;
+      if (pausedCount === 2) bothPaused();
+      await hashReleased;
+      return originalHash(pw);
+    };
+    let bootClaimPending;
+    let setupClaimPending;
+    try {
+      bootClaimPending = claimBootstrapAdmin({
+        token: tokenB,
+        name: "Inflight Boot",
+        email: raceBootEmail,
+        password: adminPassword,
+      });
+      setupClaimPending = claimFirstAdmin({
+        token: setupTokenB,
+        newPassword: adminPassword,
+      });
+      await allPaused;
+
+      // Both claims passed pre-lock verification; Better Auth commits an admin now.
+      await baAdapter.create({
+        model: "user",
+        data: {
+          name: "BA Winning Admin",
+          email: baRaceEmail2,
+          emailVerified: false,
+          role: "admin",
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+      });
+      releaseHash();
+      const [bootOutcome, setupOutcome] = await Promise.all([bootClaimPending, setupClaimPending]);
+      assert.equal(bootOutcome.kind, "invalid_token");
+      assert.equal(setupOutcome.kind, "invalid_token");
+      assert.equal(await prisma.user.count({ where: { role: "admin" } }), 1);
+    } finally {
+      authContext.password.hash = originalHash;
+      releaseHash();
+      await Promise.allSettled([bootClaimPending, setupClaimPending].filter(Boolean));
+    }
+
+    console.log(
+      "bootstrap-token: digest-only storage, Redis rate limit, concurrency lock, Better Auth sign-in & admin-create serialization, replay refusal, and post-admin silence passed on Postgres+Redis.",
+    );
+  } finally {
+    await prisma.user.deleteMany({
+      where: {
+        email: {
+          in: [
+            firstEmail,
+            secondEmail,
+            malloryEmail,
+            replayEmail,
+            baRaceEmail1,
+            baRaceEmail2,
+            setupLinkEmail1,
+            setupLinkEmail2,
+            raceBootEmail,
+          ],
+        },
+      },
+    });
+    await prisma.verification.deleteMany({ where: { identifier: BOOTSTRAP_TOKEN_IDENTIFIER } });
+    await prisma.verification.deleteMany({
+      where: { identifier: { startsWith: SETUP_TOKEN_PREFIX } },
+    });
+    await Promise.all(
+      Object.values(queues)
+        .filter((value) => value instanceof queues.Queue)
+        .map((queue) => queue.close()),
+    );
+    queues.redisConnection.disconnect();
+    await prisma.$disconnect();
+  }
+}
+
 async function main() {
   if (process.argv[2] === "--runtime-child") {
     assert.equal(process.env.RUNTIME_OPERATIONS_CHILD, "owned-disposable-services");
     if (process.argv[3] === "device-flow") await deviceFlowRaceCheck();
+    else if (process.argv[3] === "bootstrap-token") await bootstrapTokenIntegrationCheck();
     else if (process.argv[3] === "chess-admission") await chessAdmissionCheck();
     else if (process.argv[3] === "chess-official")
       await (await import("./test-chess-official.mjs")).chessOfficialCheck();
@@ -2251,6 +2615,7 @@ async function main() {
   assert.ok(
     [
       undefined,
+      "--bootstrap-token-only",
       "--chess-admission-only",
       "--chess-official-only",
       "--chess-moderation-only",
@@ -2412,6 +2777,7 @@ async function main() {
     for (const [mode, extra] of [
       ["embedded", {}],
       ["external", {}],
+      ["bootstrap-token", inviteEnv],
       ["device-flow", deviceEnv],
       ["invite-race", inviteEnv],
       // Admin's paused password write reserves two lock slots; allow a truly
@@ -2493,6 +2859,7 @@ async function main() {
         },
       ],
     ]) {
+      if (process.argv[3] === "--bootstrap-token-only" && mode !== "bootstrap-token") continue;
       if (process.argv[3] === "--chess-admission-only" && mode !== "chess-admission") continue;
       if (process.argv[3] === "--chess-official-only" && mode !== "chess-official") continue;
       if (process.argv[3] === "--chess-moderation-only" && mode !== "chess-moderation") continue;

@@ -185,6 +185,18 @@ describe("signed out", () => {
     expect(links(render()).map((link) => link.to)).toContain("/$lang/signup");
   });
 
+  it("links Sign Up to /$lang/setup when boot-log first-admin setup is primary", () => {
+    fixture.config = {
+      signupEnabled: false,
+      adminBootstrapSignupEnabled: false,
+      bootstrapSetupState: "available",
+      emailEnabled: false,
+    };
+    const destinations = links(render()).map((link) => link.to);
+    expect(destinations).toContain("/$lang/setup");
+    expect(destinations).not.toContain("/$lang/signup");
+  });
+
   it("offers no Sign Up once sign-up and the bootstrap are closed", () => {
     fixture.config = { signupEnabled: false, adminBootstrapSignupEnabled: false };
     expect(links(render()).map((link) => link.to)).toEqual(["/$lang/login"]);

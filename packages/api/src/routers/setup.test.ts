@@ -16,7 +16,12 @@ vi.mock("@cockpit-chess/env/server", () => ({
   },
 }));
 const claimFirstAdmin = vi.hoisted(() => vi.fn());
-vi.mock("../lib/admin-bootstrap", () => ({ claimFirstAdmin }));
+const claimBootstrapAdmin = vi.hoisted(() => vi.fn());
+vi.mock("../lib/admin-bootstrap", () => ({
+  BOOTSTRAP_TOKEN_MAX_LENGTH: 256,
+  claimFirstAdmin,
+  claimBootstrapAdmin,
+}));
 const consumeBudget = vi.hoisted(() => vi.fn());
 vi.mock("../lib/procedure-budget", () => ({ createProcedureBudget: () => consumeBudget }));
 
@@ -137,5 +142,102 @@ describe("setup.claimFirstAdmin", () => {
     claimFirstAdmin.mockRejectedValue(new Error("db down"));
     await expect(client.claimFirstAdmin(input)).rejects.toThrow();
     expect(audits()[0]).toMatchObject({ outcome: "error" });
+  });
+});
+
+describe("setup.bootstrapFirstAdmin", () => {
+  const bootInput = {
+    token: "boot-secret-token-value",
+    name: "Ada Lovelace",
+    email: "ada@example.com",
+    password: "a-long-secret-password",
+    locale: "en-US",
+  };
+
+  it("works anonymously even when SETUP_KEY is unset and writes secret-free audit logs", async () => {
+    delete env.SETUP_KEY;
+    claimBootstrapAdmin.mockResolvedValue({ kind: "claimed", userId: "admin-1" });
+
+    expect(await client.bootstrapFirstAdmin(bootInput)).toEqual({ success: true });
+    expect(claimBootstrapAdmin).toHaveBeenCalledWith({
+      ...bootInput,
+      adminEmails: expect.any(Set),
+    });
+    expect(audits()).toEqual([
+      {
+        event: "setup.bootstrap_first_admin",
+        outcome: "claimed",
+        ip: "203.0.113.9",
+        userId: "admin-1",
+      },
+    ]);
+    const joined = auditLines.join(" ");
+    expect(joined).not.toContain(bootInput.token);
+    expect(joined).not.toContain(bootInput.password);
+    expect(joined).not.toContain(bootInput.email);
+  });
+
+  it("charges per-IP budget before validation/claim and audits rate limits", async () => {
+    consumeBudget.mockRejectedValue(new ORPCError("TOO_MANY_REQUESTS"));
+    await expect(client.bootstrapFirstAdmin(bootInput)).rejects.toSatisfy(
+      (error) => code(error) === "TOO_MANY_REQUESTS",
+    );
+    expect(consumeBudget).toHaveBeenCalledWith("203.0.113.9");
+    expect(claimBootstrapAdmin).not.toHaveBeenCalled();
+    expect(audits()).toEqual([
+      { event: "setup.bootstrap_first_admin", outcome: "rate_limited", ip: "203.0.113.9" },
+    ]);
+  });
+
+  it("refuses under FORCE_SSO with CONFLICT and audits it", async () => {
+    env.FORCE_SSO = true;
+    await expect(client.bootstrapFirstAdmin(bootInput)).rejects.toSatisfy(
+      (error) => code(error) === "CONFLICT",
+    );
+    expect(claimBootstrapAdmin).not.toHaveBeenCalled();
+    expect(audits()).toEqual([
+      {
+        event: "setup.bootstrap_first_admin",
+        outcome: "password_signin_disabled",
+        ip: "203.0.113.9",
+      },
+    ]);
+  });
+
+  it("charges and audits malformed inputs before rejecting with BAD_REQUEST", async () => {
+    for (const malformed of [
+      { ...bootInput, token: "   " },
+      { ...bootInput, name: "A" },
+      { ...bootInput, email: "not-an-email" },
+      null,
+    ]) {
+      await expect(
+        client.bootstrapFirstAdmin(malformed as unknown as typeof bootInput),
+      ).rejects.toSatisfy((error) => code(error) === "BAD_REQUEST");
+    }
+    expect(consumeBudget).toHaveBeenCalledTimes(4);
+    expect(claimBootstrapAdmin).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["invalid_token", "BOOTSTRAP_TOKEN_INVALID"],
+    ["email_not_allowed", "BOOTSTRAP_EMAIL_NOT_ALLOWED"],
+    ["email_taken", "BOOTSTRAP_EMAIL_TAKEN"],
+    ["password_too_short", "BAD_REQUEST"],
+    ["password_too_long", "BAD_REQUEST"],
+  ] as const)("maps %s to %s", async (kind, expectedCode) => {
+    claimBootstrapAdmin.mockResolvedValue({ kind });
+    await expect(client.bootstrapFirstAdmin(bootInput)).rejects.toSatisfy(
+      (error) => code(error) === expectedCode,
+    );
+    expect(audits()[0]).toMatchObject({ event: "setup.bootstrap_first_admin", outcome: kind });
+  });
+
+  it("audits internal failures without leaking input", async () => {
+    claimBootstrapAdmin.mockRejectedValue(new Error("db down"));
+    await expect(client.bootstrapFirstAdmin(bootInput)).rejects.toThrow("db down");
+    expect(audits()).toEqual([
+      { event: "setup.bootstrap_first_admin", outcome: "error", ip: "203.0.113.9" },
+    ]);
   });
 });

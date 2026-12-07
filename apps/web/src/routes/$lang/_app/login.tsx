@@ -39,7 +39,7 @@ import {
   watchRunnerClaimIdentity,
 } from "@/lib/runner-claim-link";
 import { setSessionHint } from "@/lib/session-hint";
-import { type SignupMode, signupMode } from "@/lib/signup-mode";
+import { type BootstrapSetupState, type SignupMode, signupMode } from "@/lib/signup-mode";
 import { verificationCallback } from "@/lib/verify-email-search";
 import { accountDeletionAcknowledgement } from "@/utils/account-deletion";
 import { authRequestFailure, isCredentialRejection } from "@/utils/friendly-error";
@@ -76,6 +76,7 @@ function loginOptions(
         ssoProviderName?: string | null;
         signupEnabled?: boolean;
         adminBootstrapSignupEnabled?: boolean;
+        bootstrapSetupState?: BootstrapSetupState;
         emailEnabled?: boolean;
       }
     | undefined,
@@ -228,14 +229,16 @@ function SignupEntry({
     // keep it above a first visit's cookie banner (docs/design-system.md).
     <div className="text-center max-sm:-mt-2">
       <Link
-        to="/$lang/signup"
+        to={mode === "setup" ? "/$lang/setup" : "/$lang/signup"}
         params={{ lang }}
         search={{ redirectTo }}
         target={keepClaimTab ? "_blank" : undefined}
         rel={keepClaimTab ? "noopener noreferrer" : undefined}
         className={cn(buttonVariants({ variant: "link" }), "min-h-[44px] whitespace-normal")}
       >
-        {mode === "bootstrap" ? t("auth:signupMode.setupHint") : t("auth:login.signupHint")}
+        {mode === "bootstrap" || mode === "setup"
+          ? t("auth:signupMode.setupHint")
+          : t("auth:login.signupHint")}
       </Link>
     </div>
   );

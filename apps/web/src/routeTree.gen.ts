@@ -19,6 +19,7 @@ import { Route as LangAppAdminRouteImport } from './routes/$lang/_app/admin'
 import { Route as LangAppForgotPasswordRouteImport } from './routes/$lang/_app/forgot-password'
 import { Route as LangAppLoginRouteImport } from './routes/$lang/_app/login'
 import { Route as LangAppResetPasswordRouteImport } from './routes/$lang/_app/reset-password'
+import { Route as LangAppSetupRouteImport } from './routes/$lang/_app/setup'
 import { Route as LangAppSignupRouteImport } from './routes/$lang/_app/signup'
 import { Route as LangAppVerifyEmailRouteImport } from './routes/$lang/_app/verify-email'
 import { Route as LangPublicIndexRouteImport } from './routes/$lang/_public/index'
@@ -83,6 +84,11 @@ const LangAppLoginRoute = LangAppLoginRouteImport.update({
 const LangAppResetPasswordRoute = LangAppResetPasswordRouteImport.update({
   id: '/reset-password',
   path: '/reset-password',
+  getParentRoute: () => LangAppRouteRoute,
+} as any)
+const LangAppSetupRoute = LangAppSetupRouteImport.update({
+  id: '/setup',
+  path: '/setup',
   getParentRoute: () => LangAppRouteRoute,
 } as any)
 const LangAppSignupRoute = LangAppSignupRouteImport.update({
@@ -187,6 +193,7 @@ export interface FileRoutesByFullPath {
   '/$lang/forgot-password': typeof LangAppForgotPasswordRoute
   '/$lang/login': typeof LangAppLoginRoute
   '/$lang/reset-password': typeof LangAppResetPasswordRoute
+  '/$lang/setup': typeof LangAppSetupRoute
   '/$lang/signup': typeof LangAppSignupRoute
   '/$lang/verify-email': typeof LangAppVerifyEmailRoute
   '/$lang/licenses': typeof LangPublicLicensesRoute
@@ -213,6 +220,7 @@ export interface FileRoutesByTo {
   '/$lang/forgot-password': typeof LangAppForgotPasswordRoute
   '/$lang/login': typeof LangAppLoginRoute
   '/$lang/reset-password': typeof LangAppResetPasswordRoute
+  '/$lang/setup': typeof LangAppSetupRoute
   '/$lang/signup': typeof LangAppSignupRoute
   '/$lang/verify-email': typeof LangAppVerifyEmailRoute
   '/$lang/licenses': typeof LangPublicLicensesRoute
@@ -242,6 +250,7 @@ export interface FileRoutesById {
   '/$lang/_app/forgot-password': typeof LangAppForgotPasswordRoute
   '/$lang/_app/login': typeof LangAppLoginRoute
   '/$lang/_app/reset-password': typeof LangAppResetPasswordRoute
+  '/$lang/_app/setup': typeof LangAppSetupRoute
   '/$lang/_app/signup': typeof LangAppSignupRoute
   '/$lang/_app/verify-email': typeof LangAppVerifyEmailRoute
   '/$lang/_public/licenses': typeof LangPublicLicensesRoute
@@ -271,6 +280,7 @@ export interface FileRouteTypes {
     | '/$lang/forgot-password'
     | '/$lang/login'
     | '/$lang/reset-password'
+    | '/$lang/setup'
     | '/$lang/signup'
     | '/$lang/verify-email'
     | '/$lang/licenses'
@@ -297,6 +307,7 @@ export interface FileRouteTypes {
     | '/$lang/forgot-password'
     | '/$lang/login'
     | '/$lang/reset-password'
+    | '/$lang/setup'
     | '/$lang/signup'
     | '/$lang/verify-email'
     | '/$lang/licenses'
@@ -325,6 +336,7 @@ export interface FileRouteTypes {
     | '/$lang/_app/forgot-password'
     | '/$lang/_app/login'
     | '/$lang/_app/reset-password'
+    | '/$lang/_app/setup'
     | '/$lang/_app/signup'
     | '/$lang/_app/verify-email'
     | '/$lang/_public/licenses'
@@ -420,6 +432,13 @@ declare module '@tanstack/react-router' {
       path: '/reset-password'
       fullPath: '/$lang/reset-password'
       preLoaderRoute: typeof LangAppResetPasswordRouteImport
+      parentRoute: typeof LangAppRouteRoute
+    }
+    '/$lang/_app/setup': {
+      id: '/$lang/_app/setup'
+      path: '/setup'
+      fullPath: '/$lang/setup'
+      preLoaderRoute: typeof LangAppSetupRouteImport
       parentRoute: typeof LangAppRouteRoute
     }
     '/$lang/_app/signup': {
@@ -610,6 +629,7 @@ interface LangAppRouteRouteChildren {
   LangAppForgotPasswordRoute: typeof LangAppForgotPasswordRoute
   LangAppLoginRoute: typeof LangAppLoginRoute
   LangAppResetPasswordRoute: typeof LangAppResetPasswordRoute
+  LangAppSetupRoute: typeof LangAppSetupRoute
   LangAppSignupRoute: typeof LangAppSignupRoute
   LangAppVerifyEmailRoute: typeof LangAppVerifyEmailRoute
 }
@@ -620,6 +640,7 @@ const LangAppRouteRouteChildren: LangAppRouteRouteChildren = {
   LangAppForgotPasswordRoute: LangAppForgotPasswordRoute,
   LangAppLoginRoute: LangAppLoginRoute,
   LangAppResetPasswordRoute: LangAppResetPasswordRoute,
+  LangAppSetupRoute: LangAppSetupRoute,
   LangAppSignupRoute: LangAppSignupRoute,
   LangAppVerifyEmailRoute: LangAppVerifyEmailRoute,
 }

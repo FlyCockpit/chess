@@ -8,12 +8,14 @@ vi.mock("@cockpit-chess/db", async () => {
 });
 vi.mock("@cockpit-chess/env/server", () => ({
   env: { BETTER_AUTH_URL: "https://app.example.com" },
+  ADMIN_EMAILS: new Set<string>(),
 }));
+const hashPassword = vi.hoisted(() => vi.fn(async (password: string) => `hashed:${password}`));
 vi.mock("@cockpit-chess/auth", () => ({
   auth: {
     $context: Promise.resolve({
       password: {
-        hash: async (password: string) => `hashed:${password}`,
+        hash: hashPassword,
         config: { minPasswordLength: 12, maxPasswordLength: 128 },
       },
     }),
@@ -21,8 +23,18 @@ vi.mock("@cockpit-chess/auth", () => ({
 }));
 
 const { default: prisma } = await import("@cockpit-chess/db");
-const { bootstrapAdminName, bootstrapFirstAdmin, claimFirstAdmin, setupTokenIdentifier } =
-  await import("./admin-bootstrap");
+const {
+  BOOTSTRAP_TOKEN_IDENTIFIER,
+  bootstrapAdminName,
+  bootstrapFirstAdmin,
+  bootstrapSetupUrl,
+  claimBootstrapAdmin,
+  claimFirstAdmin,
+  hasActiveBootstrapToken,
+  issueBootstrapTokenIfNeeded,
+  setupTokenIdentifier,
+  verifyBootstrapTokenDigest,
+} = await import("./admin-bootstrap");
 
 const db = prisma as unknown as {
   $transaction: MockInstance;
@@ -198,6 +210,9 @@ describe("claimFirstAdmin", () => {
       select: { id: true },
     });
     expect(db.verification.deleteMany).toHaveBeenCalledWith({
+      where: { identifier: BOOTSTRAP_TOKEN_IDENTIFIER },
+    });
+    expect(db.verification.deleteMany).toHaveBeenCalledWith({
       where: { identifier: { startsWith: "setup-admin:" } },
     });
   });
@@ -220,12 +235,18 @@ describe("claimFirstAdmin", () => {
   });
 
   // An unspent link must die once another admin exists (ADMIN_EMAILS, say).
-  it("refuses once any admin exists, checked under the lock", async () => {
+  it("refuses once any admin exists, checked under the lock, and purges stale tokens", async () => {
     links({ id: "v1" }, { value: EMAIL });
     adminExists(true);
     expect((await claim()).kind).toBe("invalid_token");
     expect(db.user.create).not.toHaveBeenCalled();
     expect(db.account.create).not.toHaveBeenCalled();
+    expect(db.verification.deleteMany).toHaveBeenCalledWith({
+      where: { identifier: BOOTSTRAP_TOKEN_IDENTIFIER },
+    });
+    expect(db.verification.deleteMany).toHaveBeenCalledWith({
+      where: { identifier: { startsWith: "setup-admin:" } },
+    });
   });
 
   it("never promotes an account that took the address after the link was issued", async () => {
@@ -260,5 +281,284 @@ describe("bootstrapAdminName", () => {
   it("uses the local part, bounded", () => {
     expect(bootstrapAdminName("jane.doe@example.com")).toBe("jane.doe");
     expect(bootstrapAdminName(`${"x".repeat(150)}@example.com`)).toHaveLength(100);
+  });
+});
+
+describe("verifyBootstrapTokenDigest", () => {
+  it("matches only the exact token against its 64-char sha256 hex digest", () => {
+    const token = "a".repeat(43);
+    const digest = createHash("sha256").update(token, "utf8").digest("hex");
+    expect(verifyBootstrapTokenDigest(token, digest)).toBe(true);
+    expect(verifyBootstrapTokenDigest(`${token}x`, digest)).toBe(false);
+    expect(verifyBootstrapTokenDigest("", digest)).toBe(false);
+    expect(verifyBootstrapTokenDigest("x".repeat(300), digest)).toBe(false);
+    expect(verifyBootstrapTokenDigest(null, digest)).toBe(false);
+    expect(verifyBootstrapTokenDigest(token, null)).toBe(false);
+    expect(verifyBootstrapTokenDigest(token, "not-hex")).toBe(false);
+  });
+});
+
+describe("issueBootstrapTokenIfNeeded", () => {
+  it("stores only the sha256 hex digest and prints the token once under [bootstrap]", async () => {
+    adminExists(false);
+    const logged: string[] = [];
+
+    const result = await issueBootstrapTokenIfNeeded({
+      ttlSeconds: 1800,
+      now: NOW,
+      log: (line) => logged.push(line),
+    });
+
+    expect(result).toEqual({ kind: "issued", expiresAt: new Date(NOW.getTime() + 1800 * 1000) });
+    expect(logged).toHaveLength(1);
+    const lines = logged[0]!.split("\n");
+    for (const line of lines) expect(line.startsWith("[bootstrap]")).toBe(true);
+    const token = /\[bootstrap\] {3}(\S+)/.exec(logged[0]!)?.[1];
+    expect(token).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(logged[0]).toContain(bootstrapSetupUrl());
+
+    const [locked, checked, deleted, created] = order(
+      db.$executeRaw,
+      db.$queryRaw,
+      db.verification.deleteMany,
+      db.verification.create,
+    );
+    expect(locked).toBeLessThan(checked ?? 0);
+    expect(checked).toBeLessThan(deleted ?? 0);
+    expect(deleted).toBeLessThan(created ?? 0);
+
+    const written = db.verification.create.mock.calls[0]?.[0].data;
+    expect(written).toEqual({
+      identifier: BOOTSTRAP_TOKEN_IDENTIFIER,
+      value: createHash("sha256").update(token!, "utf8").digest("hex"),
+      expiresAt: new Date(NOW.getTime() + 1800 * 1000),
+    });
+    expect(written.value).not.toContain(token!);
+  });
+
+  it("issues nothing and purges any stale token when an admin already exists", async () => {
+    adminExists(true);
+    const logged: string[] = [];
+
+    const result = await issueBootstrapTokenIfNeeded({ log: (line) => logged.push(line) });
+
+    expect(result).toEqual({ kind: "admin_exists" });
+    expect(logged).toEqual([]);
+    expect(db.verification.deleteMany).toHaveBeenCalledWith({
+      where: { identifier: BOOTSTRAP_TOKEN_IDENTIFIER },
+    });
+    expect(db.verification.create).not.toHaveBeenCalled();
+  });
+
+  it("issues no token under FORCE_SSO and prints recovery guidance instead", async () => {
+    adminExists(false);
+    const logged: string[] = [];
+
+    const result = await issueBootstrapTokenIfNeeded({
+      forceSso: true,
+      log: (line) => logged.push(line),
+    });
+
+    expect(result).toEqual({ kind: "force_sso" });
+    expect(db.verification.create).not.toHaveBeenCalled();
+    expect(logged).toHaveLength(1);
+    expect(logged[0]).toContain("FORCE_SSO=true");
+    for (const line of logged[0]!.split("\n")) expect(line.startsWith("[bootstrap]")).toBe(true);
+  });
+});
+
+describe("hasActiveBootstrapToken", () => {
+  it("checks for an unexpired singleton bootstrap token row", async () => {
+    db.verification.findFirst.mockResolvedValueOnce({ id: "v1" });
+    expect(await hasActiveBootstrapToken(NOW)).toBe(true);
+    expect(db.verification.findFirst).toHaveBeenCalledWith({
+      where: { identifier: BOOTSTRAP_TOKEN_IDENTIFIER, expiresAt: { gt: NOW } },
+      orderBy: { createdAt: "desc" },
+      select: { id: true },
+    });
+
+    db.verification.findFirst.mockResolvedValueOnce(null);
+    expect(await hasActiveBootstrapToken(NOW)).toBe(false);
+  });
+});
+
+describe("claimBootstrapAdmin", () => {
+  const TOKEN = "t".repeat(43);
+  const DIGEST = createHash("sha256").update(TOKEN, "utf8").digest("hex");
+  const FUTURE = new Date(NOW.getTime() + 60_000);
+  const PAST = new Date(NOW.getTime() - 1000);
+  const PASSWORD = "a-long-new-password";
+  const base = {
+    token: TOKEN,
+    name: "Ada Lovelace",
+    email: "Ada@Example.com",
+    password: PASSWORD,
+    locale: "es-MX",
+    clock: () => NOW,
+  };
+
+  it("refuses wrong, missing, or expired tokens before password hashing, admin checks, or locking", async () => {
+    db.verification.findFirst.mockResolvedValueOnce({ value: DIGEST, expiresAt: FUTURE });
+    expect(await claimBootstrapAdmin({ ...base, token: "wrong-token" })).toEqual({
+      kind: "invalid_token",
+    });
+    expect(hashPassword).not.toHaveBeenCalled();
+    expect(db.$queryRaw).not.toHaveBeenCalled();
+    expect(db.user.findUnique).not.toHaveBeenCalled();
+    expect(db.$transaction).not.toHaveBeenCalled();
+
+    db.verification.findFirst.mockResolvedValueOnce({ value: DIGEST, expiresAt: PAST });
+    expect(await claimBootstrapAdmin(base)).toEqual({ kind: "invalid_token" });
+    expect(hashPassword).not.toHaveBeenCalled();
+    expect(db.$queryRaw).not.toHaveBeenCalled();
+    expect(db.user.findUnique).not.toHaveBeenCalled();
+    expect(db.$transaction).not.toHaveBeenCalled();
+
+    db.verification.findFirst.mockResolvedValueOnce(null);
+    expect(await claimBootstrapAdmin(base)).toEqual({ kind: "invalid_token" });
+    expect(hashPassword).not.toHaveBeenCalled();
+    expect(db.$queryRaw).not.toHaveBeenCalled();
+    expect(db.user.findUnique).not.toHaveBeenCalled();
+    expect(db.$transaction).not.toHaveBeenCalled();
+  });
+
+  it("enforces Better-Auth password length policy before hashing or locking", async () => {
+    db.verification.findFirst.mockResolvedValue({ value: DIGEST, expiresAt: FUTURE });
+    expect(await claimBootstrapAdmin({ ...base, password: "short" })).toEqual({
+      kind: "password_too_short",
+    });
+    expect(await claimBootstrapAdmin({ ...base, password: "x".repeat(129) })).toEqual({
+      kind: "password_too_long",
+    });
+    expect(hashPassword).not.toHaveBeenCalled();
+    expect(db.$transaction).not.toHaveBeenCalled();
+  });
+
+  it("creates the verified admin atomically under the bootstrap lock and deletes all setup tokens", async () => {
+    db.verification.findFirst
+      .mockResolvedValueOnce({ value: DIGEST, expiresAt: FUTURE })
+      .mockResolvedValueOnce({ value: DIGEST, expiresAt: FUTURE });
+    adminExists(false);
+
+    expect(await claimBootstrapAdmin(base)).toEqual({ kind: "claimed", userId: "new-admin" });
+
+    const [locked, checked, created] = order(db.$executeRaw, db.$queryRaw, db.user.create);
+    expect(locked).toBeLessThan(checked ?? 0);
+    expect(checked).toBeLessThan(created ?? 0);
+    expect(db.user.create).toHaveBeenCalledWith({
+      data: {
+        email: "ada@example.com",
+        name: "Ada Lovelace",
+        emailVerified: true,
+        role: "admin",
+        locale: "es-MX",
+      },
+      select: { id: true },
+    });
+    expect(db.account.create).toHaveBeenCalledWith({
+      data: {
+        userId: "new-admin",
+        providerId: "credential",
+        accountId: "new-admin",
+        password: `hashed:${PASSWORD}`,
+      },
+      select: { id: true },
+    });
+    expect(db.verification.deleteMany).toHaveBeenCalledWith({
+      where: { identifier: BOOTSTRAP_TOKEN_IDENTIFIER },
+    });
+    expect(db.verification.deleteMany).toHaveBeenCalledWith({
+      where: { identifier: { startsWith: "setup-admin:" } },
+    });
+  });
+
+  it("falls back to en-US for unsupported locales", async () => {
+    db.verification.findFirst
+      .mockResolvedValueOnce({ value: DIGEST, expiresAt: FUTURE })
+      .mockResolvedValueOnce({ value: DIGEST, expiresAt: FUTURE });
+    adminExists(false);
+
+    expect(await claimBootstrapAdmin({ ...base, locale: "fr-FR" })).toEqual({
+      kind: "claimed",
+      userId: "new-admin",
+    });
+    expect(db.user.create.mock.calls[0]?.[0].data.locale).toBe("en-US");
+  });
+
+  it("closes permanently and purges tokens once any admin exists", async () => {
+    db.verification.findFirst
+      .mockResolvedValueOnce({ value: DIGEST, expiresAt: FUTURE })
+      .mockResolvedValueOnce({ value: DIGEST, expiresAt: FUTURE });
+    adminExists(true);
+
+    expect(await claimBootstrapAdmin(base)).toEqual({ kind: "invalid_token" });
+    expect(db.user.create).not.toHaveBeenCalled();
+    expect(db.verification.deleteMany).toHaveBeenCalledWith({
+      where: { identifier: BOOTSTRAP_TOKEN_IDENTIFIER },
+    });
+  });
+
+  it("enforces ADMIN_EMAILS when non-empty without burning the token on mismatch", async () => {
+    db.verification.findFirst
+      .mockResolvedValueOnce({ value: DIGEST, expiresAt: FUTURE })
+      .mockResolvedValueOnce({ value: DIGEST, expiresAt: FUTURE });
+    adminExists(false);
+
+    expect(
+      await claimBootstrapAdmin({ ...base, adminEmails: new Set(["owner@example.com"]) }),
+    ).toEqual({ kind: "email_not_allowed" });
+    expect(db.user.create).not.toHaveBeenCalled();
+    expect(db.verification.deleteMany).not.toHaveBeenCalled();
+  });
+
+  it("refuses email_taken without promoting an existing user or burning the token", async () => {
+    db.verification.findFirst
+      .mockResolvedValueOnce({ value: DIGEST, expiresAt: FUTURE })
+      .mockResolvedValueOnce({ value: DIGEST, expiresAt: FUTURE });
+    adminExists(false);
+    db.user.findUnique.mockResolvedValueOnce({ id: "existing" });
+
+    expect(await claimBootstrapAdmin(base)).toEqual({ kind: "email_taken" });
+    expect(db.user.create).not.toHaveBeenCalled();
+    expect(db.verification.deleteMany).not.toHaveBeenCalled();
+  });
+
+  it("treats a concurrent unique-email race (P2002) as email_taken", async () => {
+    db.verification.findFirst
+      .mockResolvedValueOnce({ value: DIGEST, expiresAt: FUTURE })
+      .mockResolvedValueOnce({ value: DIGEST, expiresAt: FUTURE });
+    adminExists(false);
+    db.user.create.mockRejectedValueOnce(Object.assign(new Error("unique"), { code: "P2002" }));
+
+    expect(await claimBootstrapAdmin(base)).toEqual({ kind: "email_taken" });
+    expect(db.account.create).not.toHaveBeenCalled();
+  });
+
+  it("refuses without creating credentials or consuming the replacement token when rotated mid-claim", async () => {
+    const replacementDigest = createHash("sha256").update("r".repeat(43), "utf8").digest("hex");
+    db.verification.findFirst
+      .mockResolvedValueOnce({ value: DIGEST, expiresAt: FUTURE })
+      .mockResolvedValueOnce({ value: replacementDigest, expiresAt: FUTURE });
+
+    expect(await claimBootstrapAdmin(base)).toEqual({ kind: "invalid_token" });
+    expect(hashPassword).toHaveBeenCalledTimes(1);
+    expect(db.user.create).not.toHaveBeenCalled();
+    expect(db.account.create).not.toHaveBeenCalled();
+    expect(db.verification.deleteMany).not.toHaveBeenCalled();
+  });
+
+  it("refuses without creating credentials or deleting the token when it expires mid-claim", async () => {
+    const times = [NOW, new Date(FUTURE.getTime() + 1_000)];
+    db.verification.findFirst
+      .mockResolvedValueOnce({ value: DIGEST, expiresAt: FUTURE })
+      .mockResolvedValueOnce({ value: DIGEST, expiresAt: FUTURE });
+
+    expect(await claimBootstrapAdmin({ ...base, clock: () => times.shift() ?? FUTURE })).toEqual({
+      kind: "invalid_token",
+    });
+    expect(hashPassword).toHaveBeenCalledTimes(1);
+    expect(db.user.create).not.toHaveBeenCalled();
+    expect(db.account.create).not.toHaveBeenCalled();
+    expect(db.verification.deleteMany).not.toHaveBeenCalled();
   });
 });

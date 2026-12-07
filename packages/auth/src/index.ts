@@ -61,15 +61,18 @@ import {
   guardPasswordAccountCreate,
   guardPasswordAccountUpdate,
 } from "./password-write-lock.js";
+import { isAdminRole } from "./roles.js";
 import { resolveSignupLocale } from "./signup-locale.js";
 import { neutralizeSignUpResponse, SIGN_UP_EMAIL_PATH } from "./signup-response.js";
 import { TWO_FACTOR_ALLOW_PASSWORDLESS_ENROLLMENT } from "./two-factor-policy.js";
 import {
+  BOOTSTRAP_TOKEN_IDENTIFIER,
   getAllowedUserCreationMode,
   getGrantedUserLocale,
   getUserCreationBlockReason,
   markUserCreatedUnderGrant,
   refuseUnprovedUserCreation,
+  SETUP_TOKEN_PREFIX,
 } from "./user-creation-policy.js";
 import { withVerificationCallback } from "./verification-callback.js";
 import { createVerificationEmailDispatcher } from "./verification-email-delivery.js";
@@ -705,8 +708,25 @@ export const auth = betterAuth({
           return { data: { ...user, locale } };
         },
         // While sign-up is disabled, the sign-up after-hook lets a 200 stand
-        // only when this fired (signup-response.ts).
-        after: async () => markUserCreatedUnderGrant(),
+        // only when this fired (signup-response.ts). If an admin account was
+        // just created (ADMIN_EMAILS bootstrap), purge any active boot-log
+        // bootstrap token immediately; `claimBootstrapAdmin` also re-checks
+        // `adminUserExists` under its advisory lock.
+        after: async (user) => {
+          markUserCreatedUnderGrant();
+          if (isAdminRole((user as { role?: string | null }).role)) {
+            try {
+              await prisma.verification.deleteMany({
+                where: { identifier: BOOTSTRAP_TOKEN_IDENTIFIER },
+              });
+              await prisma.verification.deleteMany({
+                where: { identifier: { startsWith: SETUP_TOKEN_PREFIX } },
+              });
+            } catch {
+              // Best-effort purge; claimBootstrapAdmin also checks adminUserExists under its lock.
+            }
+          }
+        },
       },
     },
   },

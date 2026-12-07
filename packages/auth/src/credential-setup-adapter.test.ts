@@ -490,4 +490,56 @@ describe("admin invite INSERT authorization", () => {
     );
     expect(db.user.create).not.toHaveBeenCalled();
   });
+  it("still enforces authorizeAdminInvite when inviting an admin and purges bootstrap tokens", async () => {
+    const { BOOTSTRAP_TOKEN_IDENTIFIER, SETUP_TOKEN_PREFIX, runWithAllowedUserCreation } =
+      await import("./user-creation-policy");
+    const authorize = vi.fn(async () => {});
+    const createAdminInvite = () =>
+      adapter.create({
+        model: "user",
+        data: { name: "Invited Admin", email: user.email, emailVerified: false, role: "admin" },
+      });
+    await runWithAllowedUserCreation("admin-invite", createAdminInvite, { authorize });
+    expect(authorize).toHaveBeenCalledWith(db);
+    expect(db.user.create).toHaveBeenCalledTimes(1);
+    expect(db.verification.deleteMany).toHaveBeenCalledWith({
+      where: { identifier: BOOTSTRAP_TOKEN_IDENTIFIER },
+    });
+    expect(db.verification.deleteMany).toHaveBeenCalledWith({
+      where: { identifier: { startsWith: SETUP_TOKEN_PREFIX } },
+    });
+  });
+});
+
+describe("Better-Auth admin creation bootstrap serialization", () => {
+  it("serializes non-invite admin creation under BOOTSTRAP_LOCK_KEY and purges setup tokens", async () => {
+    const { BOOTSTRAP_LOCK_KEY, BOOTSTRAP_TOKEN_IDENTIFIER, SETUP_TOKEN_PREFIX } = await import(
+      "./user-creation-policy"
+    );
+    // Regular user creation does not take the bootstrap lock or purge tokens.
+    await adapter.create({
+      model: "user",
+      data: { name: "Regular", email: "user@example.test", role: "user" },
+    });
+    expect(db.$transaction).not.toHaveBeenCalled();
+    expect(db.$executeRaw).not.toHaveBeenCalled();
+    expect(db.verification.deleteMany).not.toHaveBeenCalled();
+
+    // Admin user creation holds BOOTSTRAP_LOCK_KEY and purges both token classes atomically.
+    await adapter.create({
+      model: "user",
+      data: { name: "Admin", email: "admin@example.test", role: "admin" },
+    });
+    expect(db.$transaction).toHaveBeenCalledTimes(1);
+    expect(db.$executeRaw).toHaveBeenCalledWith(
+      expect.arrayContaining([expect.stringContaining("pg_advisory_xact_lock")]),
+      BOOTSTRAP_LOCK_KEY,
+    );
+    expect(db.verification.deleteMany).toHaveBeenCalledWith({
+      where: { identifier: BOOTSTRAP_TOKEN_IDENTIFIER },
+    });
+    expect(db.verification.deleteMany).toHaveBeenCalledWith({
+      where: { identifier: { startsWith: SETUP_TOKEN_PREFIX } },
+    });
+  });
 });
