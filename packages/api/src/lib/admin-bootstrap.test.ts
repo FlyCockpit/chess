@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { MockInstance } from "vitest";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@cockpit-chess/db", async () => {
   const { mockDeep } = await import("vitest-mock-extended");
@@ -24,6 +24,7 @@ vi.mock("@cockpit-chess/auth", () => ({
 
 const { default: prisma } = await import("@cockpit-chess/db");
 const {
+  BOOTSTRAP_NOTICE_REMINDER_INTERVAL_MS,
   BOOTSTRAP_TOKEN_IDENTIFIER,
   bootstrapAdminName,
   bootstrapFirstAdmin,
@@ -33,6 +34,7 @@ const {
   hasActiveBootstrapToken,
   issueBootstrapTokenIfNeeded,
   setupTokenIdentifier,
+  stopBootstrapNoticeReminder,
   verifyBootstrapTokenDigest,
 } = await import("./admin-bootstrap");
 
@@ -74,6 +76,11 @@ beforeEach(() => {
   db.verification.findFirst.mockResolvedValue(null);
   db.verification.deleteMany.mockResolvedValue({ count: 0 });
   db.verification.create.mockResolvedValue({ id: "v1" });
+});
+
+afterEach(() => {
+  stopBootstrapNoticeReminder();
+  vi.useRealTimers();
 });
 
 describe("bootstrapFirstAdmin", () => {
@@ -560,5 +567,522 @@ describe("claimBootstrapAdmin", () => {
     expect(db.user.create).not.toHaveBeenCalled();
     expect(db.account.create).not.toHaveBeenCalled();
     expect(db.verification.deleteMany).not.toHaveBeenCalled();
+  });
+});
+
+describe("unclaimed bootstrap notice reminder", () => {
+  it("re-prints the exact same notice every 5 minutes without rotating the token and stops at expiry", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    let storedToken: { value: string; expiresAt: Date } | null = null;
+    db.$queryRaw.mockResolvedValue([{ exists: false }]);
+    db.verification.create.mockImplementation(
+      async ({ data }: { data: { value: string; expiresAt: Date } }) => {
+        storedToken = { value: data.value, expiresAt: data.expiresAt };
+        return { id: "v1" };
+      },
+    );
+    db.verification.findFirst.mockImplementation(async () => storedToken);
+    const log = vi.fn();
+
+    const issued = await issueBootstrapTokenIfNeeded({ ttlSeconds: 30 * 60, log });
+    expect(issued.kind).toBe("issued");
+    expect(BOOTSTRAP_NOTICE_REMINDER_INTERVAL_MS).toBe(5 * 60_000);
+    expect(log).toHaveBeenCalledTimes(1);
+    const initialNotice = String(log.mock.calls[0]?.[0]);
+    const initialToken = /\[bootstrap\] {3}(\S+)/.exec(initialNotice)?.[1];
+    expect(initialToken).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    const initialDigest = storedToken!.value;
+
+    // 4m59.999s: not yet time for the first reminder.
+    await vi.advanceTimersByTimeAsync(BOOTSTRAP_NOTICE_REMINDER_INTERVAL_MS - 1);
+    expect(log).toHaveBeenCalledTimes(1);
+
+    // 5m, 10m, 15m, 20m, 25m: exact same notice re-printed each time, same DB digest.
+    for (let expectedCalls = 2; expectedCalls <= 6; expectedCalls++) {
+      await vi.advanceTimersByTimeAsync(
+        expectedCalls === 2 ? 1 : BOOTSTRAP_NOTICE_REMINDER_INTERVAL_MS,
+      );
+      expect(log).toHaveBeenCalledTimes(expectedCalls);
+      expect(log.mock.calls[expectedCalls - 1]?.[0]).toBe(initialNotice);
+      expect(db.verification.create).toHaveBeenCalledTimes(1);
+      expect(storedToken!.value).toBe(initialDigest);
+      expect(verifyBootstrapTokenDigest(initialToken, storedToken!.value)).toBe(true);
+    }
+
+    // At 30m (expiry) and beyond: never prints again and stops querying DB.
+    const txCallsBeforeExpiry = db.$transaction.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(BOOTSTRAP_NOTICE_REMINDER_INTERVAL_MS * 3);
+    expect(log).toHaveBeenCalledTimes(6);
+    expect(db.$transaction.mock.calls.length).toBe(txCallsBeforeExpiry);
+  });
+
+  it("stops immediately once claimed via claimBootstrapAdmin and never prints again", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    let storedToken: { value: string; expiresAt: Date } | null = null;
+    let hasAdmin = false;
+    db.$queryRaw.mockImplementation(async () => [{ exists: hasAdmin }]);
+    db.verification.create.mockImplementation(
+      async ({ data }: { data: { value: string; expiresAt: Date } }) => {
+        storedToken = { value: data.value, expiresAt: data.expiresAt };
+        return { id: "v1" };
+      },
+    );
+    db.verification.findFirst.mockImplementation(async () => storedToken);
+    db.user.create.mockImplementation(async () => {
+      hasAdmin = true;
+      return { id: "new-admin" };
+    });
+    db.verification.deleteMany.mockImplementation(async () => {
+      storedToken = null;
+      return { count: 1 };
+    });
+    const log = vi.fn();
+
+    await issueBootstrapTokenIfNeeded({ ttlSeconds: 30 * 60, log });
+    const token = /\[bootstrap\] {3}(\S+)/.exec(String(log.mock.calls[0]?.[0]))?.[1] ?? "";
+    expect(log).toHaveBeenCalledTimes(1);
+
+    const claim = await claimBootstrapAdmin({
+      token,
+      name: "Ada",
+      email: "ada@example.com",
+      password: "a-long-new-password",
+    });
+    expect(claim).toEqual({ kind: "claimed", userId: "new-admin" });
+
+    const txCallsAfterClaim = db.$transaction.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(BOOTSTRAP_NOTICE_REMINDER_INTERVAL_MS * 5);
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(db.$transaction.mock.calls.length).toBe(txCallsAfterClaim);
+  });
+
+  it("stops, purges stale bootstrap tokens, and never prints once an admin exists in DB", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    let storedToken: { value: string; expiresAt: Date } | null = null;
+    let hasAdmin = false;
+    db.$queryRaw.mockImplementation(async () => [{ exists: hasAdmin }]);
+    db.verification.create.mockImplementation(
+      async ({ data }: { data: { value: string; expiresAt: Date } }) => {
+        storedToken = { value: data.value, expiresAt: data.expiresAt };
+        return { id: "v1" };
+      },
+    );
+    db.verification.findFirst.mockImplementation(async () => storedToken);
+    const log = vi.fn();
+
+    await issueBootstrapTokenIfNeeded({ ttlSeconds: 30 * 60, log });
+    expect(log).toHaveBeenCalledTimes(1);
+    db.verification.deleteMany.mockClear();
+
+    // Admin created out-of-band (or via SMTP ADMIN_EMAILS signup on another worker).
+    hasAdmin = true;
+    await vi.advanceTimersByTimeAsync(BOOTSTRAP_NOTICE_REMINDER_INTERVAL_MS);
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(db.verification.deleteMany).toHaveBeenCalledWith({
+      where: { identifier: BOOTSTRAP_TOKEN_IDENTIFIER },
+    });
+
+    const txCallsAfterStop = db.$transaction.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(BOOTSTRAP_NOTICE_REMINDER_INTERVAL_MS * 4);
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(db.$transaction.mock.calls.length).toBe(txCallsAfterStop);
+  });
+
+  it("stops and never prints if the DB token was deleted, replaced, or expired in DB", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    let storedToken: { value: string; expiresAt: Date } | null = null;
+    db.$queryRaw.mockResolvedValue([{ exists: false }]);
+    db.verification.create.mockImplementation(
+      async ({ data }: { data: { value: string; expiresAt: Date } }) => {
+        storedToken = { value: data.value, expiresAt: data.expiresAt };
+        return { id: "v1" };
+      },
+    );
+    db.verification.findFirst.mockImplementation(async () => storedToken);
+
+    // Case 1: replaced by another replica's token digest.
+    const logReplaced = vi.fn();
+    await issueBootstrapTokenIfNeeded({ ttlSeconds: 30 * 60, log: logReplaced });
+    storedToken = { value: "0".repeat(64), expiresAt: new Date(NOW.getTime() + 30 * 60_000) };
+    await vi.advanceTimersByTimeAsync(BOOTSTRAP_NOTICE_REMINDER_INTERVAL_MS * 3);
+    expect(logReplaced).toHaveBeenCalledTimes(1);
+
+    // Case 2: deleted from DB.
+    const logDeleted = vi.fn();
+    await issueBootstrapTokenIfNeeded({ ttlSeconds: 30 * 60, log: logDeleted });
+    storedToken = null;
+    await vi.advanceTimersByTimeAsync(BOOTSTRAP_NOTICE_REMINDER_INTERVAL_MS * 3);
+    expect(logDeleted).toHaveBeenCalledTimes(1);
+
+    // Case 3: DB row expiresAt shortened to the past.
+    const logExpiredDb = vi.fn();
+    await issueBootstrapTokenIfNeeded({ ttlSeconds: 30 * 60, log: logExpiredDb });
+    storedToken = { value: storedToken!.value, expiresAt: new Date(NOW.getTime() + 1000) };
+    await vi.advanceTimersByTimeAsync(BOOTSTRAP_NOTICE_REMINDER_INTERVAL_MS * 3);
+    expect(logExpiredDb).toHaveBeenCalledTimes(1);
+  });
+
+  it("never prints if stopBootstrapNoticeReminder runs while a reminder DB check is in flight", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    let storedToken: { value: string; expiresAt: Date } | null = null;
+    let releaseCheck: (() => void) | undefined;
+    let queryCount = 0;
+    db.$queryRaw.mockImplementation(async () => {
+      queryCount += 1;
+      if (queryCount === 1) return [{ exists: false }];
+      await new Promise<void>((resolve) => {
+        releaseCheck = resolve;
+      });
+      return [{ exists: false }];
+    });
+    db.verification.create.mockImplementation(
+      async ({ data }: { data: { value: string; expiresAt: Date } }) => {
+        storedToken = { value: data.value, expiresAt: data.expiresAt };
+        return { id: "v1" };
+      },
+    );
+    db.verification.findFirst.mockImplementation(async () => storedToken);
+    const log = vi.fn();
+
+    await issueBootstrapTokenIfNeeded({ ttlSeconds: 30 * 60, log });
+    expect(log).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(BOOTSTRAP_NOTICE_REMINDER_INTERVAL_MS);
+    expect(releaseCheck).toBeDefined();
+
+    stopBootstrapNoticeReminder();
+    releaseCheck?.();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(log).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(BOOTSTRAP_NOTICE_REMINDER_INTERVAL_MS * 3);
+    expect(log).toHaveBeenCalledTimes(1);
+  });
+
+  it("serializes startup and reminder ticks under lock_timeout, advisory lock, and SHARE lock on user", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    const events: string[] = [];
+    let storedToken: { value: string; expiresAt: Date } | null = null;
+    db.$executeRaw.mockImplementation(async (strings: TemplateStringsArray) => {
+      events.push(`exec:${strings.join("?")}`);
+      return 1;
+    });
+    db.$queryRaw.mockImplementation(async () => {
+      events.push("query:adminExists");
+      return [{ exists: false }];
+    });
+    db.verification.create.mockImplementation(
+      async ({ data }: { data: { value: string; expiresAt: Date } }) => {
+        storedToken = { value: data.value, expiresAt: data.expiresAt };
+        events.push("create:token");
+        return { id: "v1" };
+      },
+    );
+    db.verification.findFirst.mockImplementation(async () => {
+      events.push("findFirst:token");
+      return storedToken;
+    });
+    const log = vi.fn(() => {
+      events.push("log:notice");
+    });
+
+    await issueBootstrapTokenIfNeeded({ ttlSeconds: 30 * 60, log });
+    expect(events).toEqual([
+      "exec:SET LOCAL lock_timeout = '2s'",
+      "exec:SELECT pg_advisory_xact_lock(hashtext(?))",
+      'exec:LOCK TABLE "user" IN SHARE MODE',
+      "query:adminExists",
+      "create:token",
+      "log:notice",
+    ]);
+    expect(db.$transaction.mock.calls[0]?.[1]).toEqual({ maxWait: 2_000, timeout: 5_000 });
+
+    events.length = 0;
+    await vi.advanceTimersByTimeAsync(BOOTSTRAP_NOTICE_REMINDER_INTERVAL_MS);
+    expect(events).toEqual([
+      "exec:SET LOCAL lock_timeout = '2s'",
+      "exec:SELECT pg_advisory_xact_lock(hashtext(?))",
+      'exec:LOCK TABLE "user" IN SHARE MODE',
+      "query:adminExists",
+      "findFirst:token",
+      "log:notice",
+    ]);
+    expect(db.$transaction.mock.calls[1]?.[1]).toEqual({ maxWait: 2_000, timeout: 5_000 });
+  });
+
+  it("fails closed on transient DB errors, warns with sanitized name only, and retries", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    let storedToken: { value: string; expiresAt: Date } | null = null;
+    let queryCall = 0;
+    db.$queryRaw.mockImplementation(async () => {
+      queryCall += 1;
+      if (queryCall === 2) throw new TypeError("postgres://secret:pass@db/app");
+      return [{ exists: false }];
+    });
+    db.verification.create.mockImplementation(
+      async ({ data }: { data: { value: string; expiresAt: Date } }) => {
+        storedToken = { value: data.value, expiresAt: data.expiresAt };
+        return { id: "v1" };
+      },
+    );
+    db.verification.findFirst.mockImplementation(async () => storedToken);
+    const log = vi.fn();
+    const warn = vi.fn();
+
+    await issueBootstrapTokenIfNeeded({ ttlSeconds: 30 * 60, log, warn });
+    expect(log).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(BOOTSTRAP_NOTICE_REMINDER_INTERVAL_MS);
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledOnce();
+    expect(warn.mock.calls[0]?.[0]).toContain("TypeError");
+    expect(warn.mock.calls[0]?.[0]).not.toContain("secret:pass");
+
+    await vi.advanceTimersByTimeAsync(BOOTSTRAP_NOTICE_REMINDER_INTERVAL_MS);
+    expect(log).toHaveBeenCalledTimes(2);
+    expect(log.mock.calls[1]?.[0]).toBe(log.mock.calls[0]?.[0]);
+  });
+
+  it("handles throwing log and warn callbacks on reminder ticks without unhandledRejection", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      let storedToken: { value: string; expiresAt: Date } | null = null;
+      db.$queryRaw.mockResolvedValue([{ exists: false }]);
+      db.verification.create.mockImplementation(
+        async ({ data }: { data: { value: string; expiresAt: Date } }) => {
+          storedToken = { value: data.value, expiresAt: data.expiresAt };
+          return { id: "v1" };
+        },
+      );
+      db.verification.findFirst.mockImplementation(async () => storedToken);
+      let logCalls = 0;
+      const log = vi.fn((_message: string) => {
+        logCalls += 1;
+        if (logCalls === 2) throw new RangeError("stdout broken");
+      });
+      const warn = vi.fn((_message: string) => {
+        throw new Error("stderr broken");
+      });
+
+      await issueBootstrapTokenIfNeeded({ ttlSeconds: 30 * 60, log, warn });
+      expect(log).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(BOOTSTRAP_NOTICE_REMINDER_INTERVAL_MS);
+      expect(log).toHaveBeenCalledTimes(2);
+      expect(warn).toHaveBeenCalledOnce();
+      expect(warn.mock.calls[0]?.[0]).toContain("RangeError");
+      expect(warn.mock.calls[0]?.[0]).not.toContain("stdout broken");
+      expect(unhandled).toEqual([]);
+
+      await vi.advanceTimersByTimeAsync(BOOTSTRAP_NOTICE_REMINDER_INTERVAL_MS);
+      expect(log).toHaveBeenCalledTimes(3);
+      expect(log.mock.calls[2]?.[0]).toBe(log.mock.calls[0]?.[0]);
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("stops reminders on shutdown without deleting the DB token, and replaces prior reminders on re-issue", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    let storedToken: { value: string; expiresAt: Date } | null = null;
+    db.$queryRaw.mockResolvedValue([{ exists: false }]);
+    db.verification.create.mockImplementation(
+      async ({ data }: { data: { value: string; expiresAt: Date } }) => {
+        storedToken = { value: data.value, expiresAt: data.expiresAt };
+        return { id: "v1" };
+      },
+    );
+    db.verification.findFirst.mockImplementation(async () => storedToken);
+
+    const logFirst = vi.fn();
+    await issueBootstrapTokenIfNeeded({ ttlSeconds: 30 * 60, log: logFirst });
+    const logSecond = vi.fn();
+    await issueBootstrapTokenIfNeeded({ ttlSeconds: 30 * 60, log: logSecond });
+
+    await vi.advanceTimersByTimeAsync(BOOTSTRAP_NOTICE_REMINDER_INTERVAL_MS);
+    expect(logFirst).toHaveBeenCalledTimes(1);
+    expect(logSecond).toHaveBeenCalledTimes(2);
+    expect(logSecond.mock.calls[1]?.[0]).toBe(logSecond.mock.calls[0]?.[0]);
+
+    db.verification.deleteMany.mockClear();
+    stopBootstrapNoticeReminder();
+    expect(db.verification.deleteMany).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(BOOTSTRAP_NOTICE_REMINDER_INTERVAL_MS * 3);
+    expect(logSecond).toHaveBeenCalledTimes(2);
+  });
+
+  it("starts no reminder when disabled, under FORCE_SSO, or when TTL <= reminder interval", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    db.$queryRaw.mockResolvedValue([{ exists: false }]);
+
+    const disabledLog = vi.fn();
+    await issueBootstrapTokenIfNeeded({
+      ttlSeconds: 30 * 60,
+      log: disabledLog,
+      reminderIntervalMs: 0,
+    });
+    await vi.advanceTimersByTimeAsync(BOOTSTRAP_NOTICE_REMINDER_INTERVAL_MS * 2);
+    expect(disabledLog).toHaveBeenCalledTimes(1);
+
+    const shortTtlLog = vi.fn();
+    await issueBootstrapTokenIfNeeded({ ttlSeconds: 5 * 60, log: shortTtlLog });
+    await vi.advanceTimersByTimeAsync(BOOTSTRAP_NOTICE_REMINDER_INTERVAL_MS * 2);
+    expect(shortTtlLog).toHaveBeenCalledTimes(1);
+
+    const ssoLog = vi.fn();
+    await issueBootstrapTokenIfNeeded({ forceSso: true, log: ssoLog });
+    await vi.advanceTimersByTimeAsync(BOOTSTRAP_NOTICE_REMINDER_INTERVAL_MS * 2);
+    expect(ssoLog).toHaveBeenCalledTimes(1);
+  });
+
+  it("cancels issuance and never prints or starts reminders if stopBootstrapNoticeReminder runs mid-issuance", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    let releaseCreate: (() => void) | undefined;
+    db.$queryRaw.mockResolvedValue([{ exists: false }]);
+    db.verification.create.mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => {
+        releaseCreate = resolve;
+      });
+      return { id: "v1" };
+    });
+    const log = vi.fn();
+
+    const pending = issueBootstrapTokenIfNeeded({ ttlSeconds: 30 * 60, log });
+    await vi.waitFor(() => expect(releaseCreate).toBeDefined());
+
+    // Shutdown (or a concurrent claim/re-issue) calls stop while issuance awaits DB.
+    stopBootstrapNoticeReminder();
+    releaseCreate?.();
+
+    expect(await pending).toEqual({ kind: "cancelled" });
+    expect(log).not.toHaveBeenCalled();
+
+    const txCallsAfterCancel = db.$transaction.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(BOOTSTRAP_NOTICE_REMINDER_INTERVAL_MS * 3);
+    expect(log).not.toHaveBeenCalled();
+    expect(db.$transaction.mock.calls.length).toBe(txCallsAfterCancel);
+  });
+
+  it("never starts reminders if stopBootstrapNoticeReminder runs while issuance transaction is committing", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    let storedToken: { value: string; expiresAt: Date } | null = null;
+    let releaseCommit: (() => void) | undefined;
+    db.$queryRaw.mockResolvedValue([{ exists: false }]);
+    db.verification.create.mockImplementation(
+      async ({ data }: { data: { value: string; expiresAt: Date } }) => {
+        storedToken = { value: data.value, expiresAt: data.expiresAt };
+        return { id: "v1" };
+      },
+    );
+    db.verification.findFirst.mockImplementation(async () => storedToken);
+    db.$transaction.mockImplementationOnce(async (operation: (tx: unknown) => Promise<unknown>) => {
+      const result = await operation(db);
+      await new Promise<void>((resolve) => {
+        releaseCommit = resolve;
+      });
+      return result;
+    });
+    const log = vi.fn();
+
+    const pending = issueBootstrapTokenIfNeeded({ ttlSeconds: 30 * 60, log });
+    await vi.waitFor(() => expect(releaseCommit).toBeDefined());
+    expect(log).toHaveBeenCalledTimes(1);
+
+    stopBootstrapNoticeReminder();
+    releaseCommit?.();
+    expect((await pending).kind).toBe("issued");
+
+    const txCallsAfterStop = db.$transaction.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(BOOTSTRAP_NOTICE_REMINDER_INTERVAL_MS * 3);
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(db.$transaction.mock.calls.length).toBe(txCallsAfterStop);
+  });
+
+  it("re-samples the clock after awaited DB queries and skips printing if expiry passed mid-query", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    let storedToken: { value: string; expiresAt: Date } | null = null;
+    let currentTime = NOW;
+    const clock = () => currentTime;
+    db.$queryRaw.mockResolvedValue([{ exists: false }]);
+    db.verification.create.mockImplementation(
+      async ({ data }: { data: { value: string; expiresAt: Date } }) => {
+        storedToken = { value: data.value, expiresAt: data.expiresAt };
+        return { id: "v1" };
+      },
+    );
+    db.verification.findFirst.mockImplementationOnce(async () => {
+      // Token expires while the DB verification lookup is pending.
+      currentTime = new Date(NOW.getTime() + 10 * 60_000);
+      return storedToken;
+    });
+    const log = vi.fn();
+
+    await issueBootstrapTokenIfNeeded({ ttlSeconds: 10 * 60, clock, log });
+    expect(log).toHaveBeenCalledTimes(1);
+
+    // Advance to +5m (still before 10m expiry when tick starts).
+    currentTime = new Date(NOW.getTime() + BOOTSTRAP_NOTICE_REMINDER_INTERVAL_MS);
+    await vi.advanceTimersByTimeAsync(BOOTSTRAP_NOTICE_REMINDER_INTERVAL_MS);
+
+    expect(log).toHaveBeenCalledTimes(1);
+    const txCallsAfterExpiry = db.$transaction.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(BOOTSTRAP_NOTICE_REMINDER_INTERVAL_MS * 3);
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(db.$transaction.mock.calls.length).toBe(txCallsAfterExpiry);
+  });
+
+  it("re-samples the clock after awaited DB queries and stops if shortened DB expiresAt passes mid-query", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    let storedToken: { value: string; expiresAt: Date } | null = null;
+    let currentTime = NOW;
+    const clock = () => currentTime;
+    db.$queryRaw.mockResolvedValue([{ exists: false }]);
+    db.verification.create.mockImplementation(
+      async ({ data }: { data: { value: string; expiresAt: Date } }) => {
+        storedToken = { value: data.value, expiresAt: data.expiresAt };
+        return { id: "v1" };
+      },
+    );
+    db.verification.findFirst.mockImplementationOnce(async () => {
+      // Shortened DB expiry (5m + 500ms) passes while the lookup is pending.
+      currentTime = new Date(NOW.getTime() + BOOTSTRAP_NOTICE_REMINDER_INTERVAL_MS + 500);
+      return {
+        value: storedToken!.value,
+        expiresAt: new Date(NOW.getTime() + BOOTSTRAP_NOTICE_REMINDER_INTERVAL_MS + 250),
+      };
+    });
+    const log = vi.fn();
+
+    await issueBootstrapTokenIfNeeded({ ttlSeconds: 30 * 60, clock, log });
+    expect(log).toHaveBeenCalledTimes(1);
+
+    currentTime = new Date(NOW.getTime() + BOOTSTRAP_NOTICE_REMINDER_INTERVAL_MS);
+    await vi.advanceTimersByTimeAsync(BOOTSTRAP_NOTICE_REMINDER_INTERVAL_MS);
+
+    expect(log).toHaveBeenCalledTimes(1);
+    const txCallsAfterExpiry = db.$transaction.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(BOOTSTRAP_NOTICE_REMINDER_INTERVAL_MS * 3);
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(db.$transaction.mock.calls.length).toBe(txCallsAfterExpiry);
   });
 });

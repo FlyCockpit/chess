@@ -263,9 +263,50 @@ describe("createServerLifecycle", () => {
     expect(listen).not.toHaveBeenCalled();
   });
 
+  it("runs onShutdown hooks once at shutdown start and isolates hook errors", async () => {
+    state.mode = "external";
+    const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const { createServerLifecycle } = await import("./lifecycle");
+      const lifecycle = createServerLifecycle();
+      const firstHook = vi.fn(() => {
+        state.events.push("shutdown-hook-1");
+        throw new Error("hook boom");
+      });
+      const secondHook = vi.fn(() => {
+        state.events.push("shutdown-hook-2");
+      });
+      lifecycle.onShutdown(firstHook);
+      lifecycle.onShutdown(secondHook);
+
+      const close = vi.fn((cb: () => void) => cb());
+      await lifecycle.start(() => ({ close, closeIdleConnections: vi.fn() }));
+      listeners.get("SIGTERM")?.();
+      // Duplicate signal must not re-run hooks.
+      listeners.get("SIGINT")?.();
+      await vi.advanceTimersByTimeAsync(5_000);
+      await vi.waitFor(() => expect(state.disconnectDb).toHaveBeenCalledOnce());
+
+      expect(firstHook).toHaveBeenCalledOnce();
+      expect(secondHook).toHaveBeenCalledOnce();
+      expect(errorLog).toHaveBeenCalledWith("[server] Shutdown hook failed:", expect.any(Error));
+      expect(state.events.indexOf("shutdown-hook-1")).toBeLessThan(
+        state.events.indexOf("db-disconnect"),
+      );
+      expect(state.events.indexOf("shutdown-hook-2")).toBeLessThan(
+        state.events.indexOf("db-disconnect"),
+      );
+      expect(() => lifecycle.onShutdown(() => {})).toThrow("cancelled");
+      expect(process.exit).toHaveBeenCalledWith(0);
+    } finally {
+      errorLog.mockRestore();
+    }
+  });
+
   it("the real entrypoint wires lifecycle readiness and passes the server queue inventory", () => {
     const source = readFileSync(new URL("./index.ts", import.meta.url), "utf8");
     expect(source).toContain("const lifecycle = createServerLifecycle()");
+    expect(source).toContain("lifecycle.onShutdown(() => stopBootstrapNoticeReminder())");
     expect(source).toContain("await lifecycle.start((onListening) =>");
     expect(source).toContain("lifecycle.isShuttingDown()");
     expect(source).toContain("lifecycle.isWorkerReady()");

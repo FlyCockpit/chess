@@ -2180,6 +2180,7 @@ async function bootstrapTokenIntegrationCheck() {
       claimFirstAdmin,
       hasActiveBootstrapToken,
       issueBootstrapTokenIfNeeded,
+      stopBootstrapNoticeReminder,
     },
     { setupRouter },
     { createRouterClient },
@@ -2220,6 +2221,7 @@ async function bootstrapTokenIntegrationCheck() {
     const logs = [];
     const issued = await issueBootstrapTokenIfNeeded({
       ttlSeconds: 1800,
+      reminderIntervalMs: 50,
       log: (line) => logs.push(line),
     });
     assert.equal(issued.kind, "issued");
@@ -2227,6 +2229,13 @@ async function bootstrapTokenIntegrationCheck() {
     const token = /\[bootstrap\] {3}(\S+)/.exec(logs[0])?.[1];
     assert.ok(token && token.length === 43, "printed 43-char base64url bootstrap token");
     assert.equal(await hasActiveBootstrapToken(), true);
+
+    // While unclaimed and unexpired, the reminder re-prints the exact same notice.
+    for (let i = 0; i < 40 && logs.length < 2; i++) {
+      await delay(25);
+    }
+    assert.ok(logs.length >= 2, "unclaimed bootstrap notice re-prints on Postgres");
+    assert.equal(logs[1], logs[0], "reminder re-prints the exact same notice without rotating");
 
     // Database must hold ONLY the SHA-256 hex digest, never the plaintext token.
     const row = await prisma.verification.findFirst({
@@ -2289,6 +2298,11 @@ async function bootstrapTokenIntegrationCheck() {
     assert.deepEqual(kinds, ["claimed", "invalid_token"]);
     assert.equal(await prisma.user.count({ where: { role: "admin", emailVerified: true } }), 1);
     assert.equal(await hasActiveBootstrapToken(), false);
+
+    // Once claimed, the reminder never prints again.
+    const logsAfterClaim = logs.length;
+    await delay(150);
+    assert.equal(logs.length, logsAfterClaim, "bootstrap reminder stops once an admin exists");
 
     // The newly created admin can sign in immediately through real Better Auth
     // (proving peppered password hash + emailVerified: true match Better Auth).
@@ -2488,6 +2502,7 @@ async function bootstrapTokenIntegrationCheck() {
       "bootstrap-token: digest-only storage, Redis rate limit, concurrency lock, Better Auth sign-in & admin-create serialization, replay refusal, and post-admin silence passed on Postgres+Redis.",
     );
   } finally {
+    stopBootstrapNoticeReminder();
     await prisma.user.deleteMany({
       where: {
         email: {

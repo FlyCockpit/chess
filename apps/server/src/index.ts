@@ -8,7 +8,10 @@ import {
   type CredentialKind,
   createContext,
 } from "@cockpit-chess/api/context";
-import { issueBootstrapTokenIfNeeded } from "@cockpit-chess/api/lib/admin-bootstrap";
+import {
+  issueBootstrapTokenIfNeeded,
+  stopBootstrapNoticeReminder,
+} from "@cockpit-chess/api/lib/admin-bootstrap";
 import { retryableBusyInterceptor } from "@cockpit-chess/api/lib/owner-busy";
 import { appRouter } from "@cockpit-chess/api/routers/index";
 import {
@@ -93,7 +96,7 @@ import {
   signupRecipientLimiter,
   ssrLimiter,
 } from "./rate-limit.js";
-import { requestLog, sanitizedRequestPath } from "./request-log.js";
+import { createRequestLog, sanitizedRequestPath } from "./request-log.js";
 import { mountRunnerClaimRoutes } from "./runner-claim.js";
 import { mountRunnerWsRoutes } from "./runner-ws-routes.js";
 import { createRunnerWebSocketRuntime } from "./runner-ws-runtime.js";
@@ -169,7 +172,11 @@ app.use("/*", async (c, next) => {
 });
 
 // Log route and timing without copying auth credentials into access logs.
-app.use("/*", requestLog);
+// In production, omit successful health/readiness probes and static assets so
+// startup notices (such as `[bootstrap]`) stay visible in short container log
+// views. See request-log.ts.
+const quietAccessLogs = env.NODE_ENV === "production";
+app.use("/*", createRequestLog(undefined, { quietProbesAndAssets: quietAccessLogs }));
 
 // Catch any uncaught error from a route/middleware so admins get a stack
 // trace + request context in the logs instead of an opaque 500 in the client.
@@ -276,6 +283,7 @@ app.get("/health", (c) => c.json({ ok: true }));
 // Its OWN bucket, not a remount of `rpcLimiter`: readiness and app traffic are
 // exactly the two things that must stay independent during an incident.
 const lifecycle = createServerLifecycle();
+lifecycle.onShutdown(() => stopBootstrapNoticeReminder());
 const commit = readBuildCommit();
 
 // The drain answer comes BEFORE the limiter, and must stay there. During a
@@ -740,15 +748,22 @@ if (env.NODE_ENV === "production") {
 await syncPasswordPepper(prisma, passwordPepper);
 
 // First-admin bootstrap: when no administrator exists (and FORCE_SSO is off),
-// issue a short-lived one-time token (stored as SHA-256 digest only) and print
-// it once under `[bootstrap]` for the browser `/setup` flow.
-try {
-  await issueBootstrapTokenIfNeeded({ forceSso: FORCE_SSO });
-} catch (err) {
-  const errLabel = err instanceof Error ? err.name : typeof err;
-  console.error(
-    `[bootstrap] Could not initialize first-admin setup token (${errLabel}); restart once the database is reachable.`,
-  );
+// issue a short-lived one-time token (stored as SHA-256 digest only), print it
+// under `[bootstrap]` for the browser `/setup` flow, and re-print that same
+// unclaimed notice every 5 minutes until an admin exists or the token expires.
+if (!lifecycle.isShuttingDown()) {
+  try {
+    await issueBootstrapTokenIfNeeded({
+      forceSso: FORCE_SSO,
+      log: (message) => console.log(message),
+      warn: (message) => console.warn(message),
+    });
+  } catch (err) {
+    const errLabel = err instanceof Error ? err.name : typeof err;
+    console.error(
+      `[bootstrap] Could not initialize first-admin setup token (${errLabel}); restart once the database is reachable.`,
+    );
+  }
 }
 
 await lifecycle.start((onListening) =>

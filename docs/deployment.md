@@ -173,7 +173,7 @@ Three ways to create the first administrator. Use the **browser setup page** (bo
 
 ### Browser setup with a one-time `[bootstrap]` token (recommended — no email or CLI needed)
 
-When the server starts and no administrator exists yet (and `FORCE_SSO` is not enabled), it generates a short-lived, single-use setup token, stores only its SHA-256 digest in Postgres (never plaintext), and prints it once to stdout under `[bootstrap]`:
+When the server starts and no administrator exists yet (and `FORCE_SSO` is not enabled), it generates a short-lived, single-use setup token, stores only its SHA-256 digest in Postgres (never plaintext), prints it to stdout under `[bootstrap]`, and re-prints that same unclaimed notice every 5 minutes until an admin exists or the 30-minute token expires:
 
 ```text
 [bootstrap] No administrator account exists yet. One-time first-admin setup token:
@@ -187,7 +187,7 @@ When the server starts and no administrator exists yet (and `FORCE_SSO` is not e
 3. The server verifies the token in constant time (rate-limited at 5 attempts per 15 minutes per IP with a 15-minute block, fail-closed), creates the verified administrator atomically, invalidates both boot-log and `SETUP_KEY` tokens immediately, and signs you in.
 4. On the next step, enroll an authenticator app (TOTP) immediately or skip for now (administrators must enable two-factor authentication within the 24-hour grace window).
 
-Treat the boot logs as secret until setup completes. The token expires after 30 minutes and is never printed again; if it expires or scrolls away before you use it, restart the server container to issue and print a fresh token (replacing the old one). Once any administrator exists, the bootstrap closes permanently and future restarts print nothing. Under `FORCE_SSO=true`, password sign-in is off so no token is issued — temporarily unset `FORCE_SSO`, finish setup, sign in once with SSO to link the account, then turn `FORCE_SSO` back on.
+Treat the boot logs as secret until setup completes. In production, access logs omit successful `/health`, `/ready`, and static asset requests (keeping errors and non-asset requests) so startup notices stay visible in short container log views, and the unclaimed `[bootstrap]` notice repeats every 5 minutes until an administrator exists or the 30-minute token expires (never after). If the token expires before you use it, restart the server container to issue and print a fresh token (replacing the old one). Once any administrator exists, the bootstrap closes permanently and future restarts print nothing. Under `FORCE_SSO=true`, password sign-in is off so no token is issued — temporarily unset `FORCE_SSO`, finish setup, sign in once with SSO to link the account, then turn `FORCE_SSO` back on.
 
 ### With a setup key (scripted / CI deploys, no email or log access)
 

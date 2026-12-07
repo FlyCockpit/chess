@@ -1,4 +1,6 @@
-import type { Context, Next } from "hono";
+import { readFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
+import { type Context, Hono, type Next } from "hono";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const state = vi.hoisted(() => ({
@@ -13,10 +15,12 @@ const state = vi.hoisted(() => ({
   passwordPepper: {},
   syncPasswordPepper: vi.fn().mockResolvedValue(undefined),
   issueBootstrapTokenIfNeeded: vi.fn().mockResolvedValue({ kind: "admin_exists" }),
+  stopBootstrapNoticeReminder: vi.fn(),
   adminBootstrapMarkerArgs: [] as Array<unknown[]>,
   runnerServer: {},
   runnerCreate: vi.fn(),
   runnerStop: vi.fn(async () => {}),
+  onShutdown: vi.fn<(hook: () => void) => void>(),
   addTransportDrain: vi.fn<(drain: () => Promise<void>) => void>(),
   addPostHttpDrain: vi.fn<(drain: (budgetMs: number) => Promise<void>) => void>(),
   drainVerificationEmailDeliveries: vi.fn<(timeoutMs?: number) => Promise<boolean>>(
@@ -77,6 +81,7 @@ vi.mock("@cockpit-chess/queue", () => ({ QUEUE_NAMES: {}, redisConnection: {} })
 vi.mock("@cockpit-chess/queue/consumer-health", () => ({ hasExternalConsumer: vi.fn() }));
 vi.mock("@cockpit-chess/api/lib/admin-bootstrap", () => ({
   issueBootstrapTokenIfNeeded: state.issueBootstrapTokenIfNeeded,
+  stopBootstrapNoticeReminder: state.stopBootstrapNoticeReminder,
 }));
 vi.mock("@cockpit-chess/api/routers/index", async () => {
   const { adminProcedure } = await import("@cockpit-chess/api");
@@ -101,6 +106,7 @@ vi.mock("@hono/node-server", () => ({
 vi.mock("./lifecycle.js", () => ({
   createServerLifecycle: () => ({
     start: async (listen: () => unknown) => listen(),
+    onShutdown: state.onShutdown,
     addTransportDrain: state.addTransportDrain,
     addPostHttpDrain: state.addPostHttpDrain,
     trackRequest: <T>(run: () => T | Promise<T>) => run(),
@@ -190,6 +196,7 @@ releasePepperSync();
 await startup;
 const runnerCreateCalls = [...state.runnerCreate.mock.calls];
 const bootstrapTokenCalls = [...state.issueBootstrapTokenIfNeeded.mock.calls];
+const shutdownHooks = [...state.onShutdown.mock.calls];
 const transportDrains = [...state.addTransportDrain.mock.calls];
 const postHttpDrains = [...state.addPostHttpDrain.mock.calls];
 
@@ -250,9 +257,75 @@ it("awaits password pepper synchronization before listening", async () => {
   expect(state.fetch).toBeDefined();
 });
 
-it("initializes the boot-log first-admin token at startup and disables SMTP adminBootstrapMarker without SMTP", () => {
-  expect(bootstrapTokenCalls).toEqual([[{ forceSso: false }]]);
+it("initializes the boot-log first-admin token at startup, wires shutdown stop, and disables SMTP adminBootstrapMarker without SMTP", () => {
+  expect(bootstrapTokenCalls).toEqual([
+    [{ forceSso: false, log: expect.any(Function), warn: expect.any(Function) }],
+  ]);
+  const opts = bootstrapTokenCalls[0]?.[0] as {
+    log: (message: string) => void;
+    warn: (message: string) => void;
+  };
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  opts.log("[bootstrap] test");
+  opts.warn("[bootstrap] warn");
+  expect(console.log).toHaveBeenCalledWith("[bootstrap] test");
+  expect(warn).toHaveBeenCalledWith("[bootstrap] warn");
+
+  expect(shutdownHooks).toHaveLength(1);
+  shutdownHooks[0]?.[0]();
+  expect(state.stopBootstrapNoticeReminder).toHaveBeenCalledOnce();
+
   expect(state.adminBootstrapMarkerArgs).toEqual([[expect.any(Set), { enabled: false }]]);
+});
+
+describe("production access-log and bootstrap reminder wiring", () => {
+  const source = readFileSync(new URL("./index.ts", import.meta.url), "utf8");
+
+  it("quiets probes and static assets only in production", async () => {
+    const logStart = source.indexOf("const quietAccessLogs =");
+    const logEnd = source.indexOf("\n", source.indexOf("createRequestLog(", logStart)) + 1;
+    if (logStart < 0 || logEnd <= logStart) {
+      throw new Error("Request logger middleware missing");
+    }
+    const { createRequestLog } = await import("./request-log.js");
+    for (const [nodeEnv, expectedLines] of [
+      ["production", 0],
+      ["development", 1],
+    ] as const) {
+      const logged: string[] = [];
+      const testApp = new Hono();
+      runInNewContext(source.slice(logStart, logEnd), {
+        app: testApp,
+        env: { NODE_ENV: nodeEnv },
+        createRequestLog: (
+          _log: ((line: string) => void) | undefined,
+          options?: { quietProbesAndAssets?: boolean },
+        ) => createRequestLog((line) => logged.push(line), options),
+      });
+      testApp.get("/health", (c) => c.json({ ok: true }));
+      const res = await testApp.request("/health");
+      expect(res.status).toBe(200);
+      expect(logged).toHaveLength(expectedLines);
+    }
+  });
+
+  it("skips bootstrap token issuance once shutdown has already begun", async () => {
+    const bootStart = source.indexOf(
+      "if (!lifecycle.isShuttingDown()) {\n  try {\n    await issueBootstrapTokenIfNeeded({",
+    );
+    const bootEnd = source.indexOf("\n}\n", bootStart) + "\n}".length;
+    if (bootStart < 0 || bootEnd <= bootStart) {
+      throw new Error("Bootstrap token initialization missing");
+    }
+    const issueBootstrapTokenIfNeeded = vi.fn(async () => ({ kind: "admin_exists" as const }));
+    await runInNewContext(`(async () => {\n${source.slice(bootStart, bootEnd)}\n})()`, {
+      FORCE_SSO: false,
+      lifecycle: { isShuttingDown: () => true },
+      issueBootstrapTokenIfNeeded,
+      console: { log: vi.fn(), warn: vi.fn(), error: vi.fn() },
+    });
+    expect(issueBootstrapTokenIfNeeded).not.toHaveBeenCalled();
+  });
 });
 
 it("enforces private/no-store on the real app's readiness failure and health responses", async () => {

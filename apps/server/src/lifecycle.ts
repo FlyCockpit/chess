@@ -37,6 +37,7 @@ export function createServerLifecycle() {
   let closing: Promise<void> | undefined;
   let claimed = false;
   let exitCode = 0;
+  const shutdownHooks: Array<() => void> = [];
   const transportDrains: Array<() => Promise<void>> = [];
   const postHttpDrains: Array<(budgetMs: number) => Promise<void>> = [];
   const activeRequests = new Set<Promise<void>>();
@@ -64,6 +65,13 @@ export function createServerLifecycle() {
   function shutdown(reason: string, code = 0): Promise<void> {
     if (code) exitCode = code;
     if (closing) return closing;
+    for (const hook of shutdownHooks) {
+      try {
+        hook();
+      } catch (error) {
+        console.error("[server] Shutdown hook failed:", error);
+      }
+    }
     // Set the process watchdog before cancellation invokes runtime callbacks.
     const watchdog = setTimeout(() => process.exit(exitCode || 1), SHUTDOWN_WATCHDOG_MS);
     const drainDeadline = performance.now() + SHUTDOWN_DRAIN_BUDGET_MS;
@@ -218,6 +226,10 @@ export function createServerLifecycle() {
     process.exit(1);
   });
   return {
+    onShutdown(hook: () => void) {
+      if (startup.signal.aborted) throw new Error("Server startup cancelled.");
+      shutdownHooks.push(hook);
+    },
     addTransportDrain(drain: () => Promise<void>) {
       if (startup.signal.aborted) throw new Error("Server startup cancelled.");
       transportDrains.push(drain);
