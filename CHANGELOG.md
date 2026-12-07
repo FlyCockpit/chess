@@ -24,3 +24,4 @@ First public release.
 - Automatic pre-migration and pre-drop dumps are off unless `BACKUP_ENABLED=true`. With it set, a migrating start refuses without a usable destination or, for S3, without the writer key. The writer keys are held only while migrating and never reach the running app.
 - Localized deletion notices for opted-in verified admins, retried every 15 minutes for up to 14 days.
 - `__Host-`-prefixed Better-Auth session and auth cookies over HTTPS/production (`Secure`, `HttpOnly`, `Path=/`, no `Domain`; upgrading an existing deployment signs browser sessions out once, while CLI device sessions and API keys remain valid).
+- Two-factor `otpauth://` URIs derive their issuer and label from the configured display name (`VITE_APP_NAME`, defaulting to `Cockpit Chess`, never a slug or containing `:`) and include the URL-encoded `image` parameter pointing at `<origin>/pwa-512x512.png`; existing authenticator enrolments keep working unchanged.

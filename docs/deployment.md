@@ -67,7 +67,7 @@ For Dokploy-managed PostgreSQL or Valkey, use the native Application checklist w
 | `BACKUP_SCHEDULE`, `BACKUP_HOUR_UTC`, `BACKUP_KEEP` | Daily service: `off`/`daily`, hour 0–23 (default 3), retention 1–365 (default 14) |
 | `BUILD_VERSION` | Docker build argument containing the full lowercase Git SHA |
 
-`VITE_*` values are compiled into the web bundle; changing them requires a rebuild. Leave `VITE_SERVER_URL` unset for a same-origin deployment. `VITE_APP_NAME` defaults to Cockpit Chess. Set `CORS_ORIGIN` only for an intentional cross-origin browser deployment, using an exact origin.
+`VITE_*` values are compiled into the web bundle; changing them requires a rebuild. Leave `VITE_SERVER_URL` unset for a same-origin deployment. `VITE_APP_NAME` defaults to Cockpit Chess and is carried into the server image for `/llms.txt` and 2FA TOTP issuer labels (existing authenticator entries keep working if it changes; the `otpauth://` URI also includes an `image` URL pointing at `<origin>/pwa-512x512.png`). Set `CORS_ORIGIN` only for an intentional cross-origin browser deployment, using an exact origin.
 
 The server and worker images bake a `BUILD_COMMIT` file beside their bundles outside the Turbo cache, using `BUILD_VERSION` or readable minimal Git metadata. This is not a runtime environment variable; the server reports it on `/ready`, and `pnpm dokploy:verify` reads it from each container. A checkout/worktree without either usable source reports `commit: null`; deployment acceptance cannot establish its identity. CI should always pass the full SHA:
 

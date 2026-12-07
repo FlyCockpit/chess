@@ -25,7 +25,7 @@ type Options = {
 };
 const keys = new Set(ENV_VARS.map((variable) => variable.key));
 const sharedKeys = new Set(Object.keys(sharedVars));
-const serverKeys = new Set([...sharedKeys, ...Object.keys(serverVars)]);
+const serverKeys = new Set([...sharedKeys, ...Object.keys(serverVars), "VITE_APP_NAME"]);
 
 /**
  * A repository URL Docker can use as a Git build context: https://, ssh:// or
@@ -290,9 +290,10 @@ function composeEnvironments(options: Options): Record<string, Record<string, st
       ]),
       SMTP_PORT: composeVar("SMTP_PORT", "587"),
       // Optional (COMPOSE_OPTIONAL_VARIABLES): passed through so the email-free
-      // first-admin bootstrap works on the compose path; unset = route absent.
+      // first-admin bootstrap and custom display name reach the server runtime.
       SETUP_KEY: composeVar("SETUP_KEY"),
       BETTER_AUTH_SECRET_PREVIOUS: composeVar("BETTER_AUTH_SECRET_PREVIOUS"),
+      VITE_APP_NAME: composeVar("VITE_APP_NAME"),
       BETTER_AUTH_URL: new URL(options.url).origin,
       WORKER_MODE: worker ? "external" : "embedded",
       MIGRATE_ON_START: "true",
@@ -330,7 +331,11 @@ function composeEnvironments(options: Options): Record<string, Record<string, st
  * production value, so they are not on the checklist of variables to fill.
  * SETUP_KEY is set only for the first-admin bootstrap, then removed.
  */
-const COMPOSE_OPTIONAL_VARIABLES = new Set(["SETUP_KEY", "BETTER_AUTH_SECRET_PREVIOUS"]);
+const COMPOSE_OPTIONAL_VARIABLES = new Set([
+  "SETUP_KEY",
+  "BETTER_AUTH_SECRET_PREVIOUS",
+  "VITE_APP_NAME",
+]);
 
 function composeChecklist(options: Options) {
   return {
@@ -379,7 +384,7 @@ export function generateDokployCompose(options: Options): string {
       context: ${buildContext(options)}
       dockerfile: ${role === "server" ? "Dockerfile" : "Dockerfile.worker"}
       args:
-        BUILD_VERSION: \${BUILD_VERSION:-}${keepGitDir(options)}
+        BUILD_VERSION: \${BUILD_VERSION:-}${role === "server" ? `\n        VITE_APP_NAME: ${composeVar("VITE_APP_NAME")}` : ""}${keepGitDir(options)}
     restart: unless-stopped
     stop_grace_period: 30s
     depends_on:

@@ -5,6 +5,7 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./app-name": "./src/app-name.ts",
     "./backup-config": "./src/backup-config.ts",
     "./shared": "./src/shared.ts",
     "./vars/server": "./src/vars/server.ts",

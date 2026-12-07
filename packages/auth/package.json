@@ -55,6 +55,9 @@
     "./set-password-link-lock": {
       "default": "./src/set-password-link-lock.ts"
     },
+    "./two-factor-issuer": {
+      "default": "./src/two-factor-issuer.ts"
+    },
     "./two-factor-policy": {
       "default": "./src/two-factor-policy.ts"
     },

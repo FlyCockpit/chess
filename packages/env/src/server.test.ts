@@ -329,17 +329,19 @@ describe("server env — SETUP_KEY", () => {
 });
 
 describe("server env — resolveAppName", () => {
-  it("defaults to App when unset or empty (Docker exports empty-string ARGs)", async () => {
+  it("defaults to Cockpit Chess when unset, empty, or whitespace-only (Docker exports empty-string ARGs)", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
     const mod = await importServerEnv();
     expect(mod.resolveAppName(undefined)).toBe("Cockpit Chess");
     expect(mod.resolveAppName("")).toBe("Cockpit Chess");
+    expect(mod.resolveAppName("   \t  ")).toBe("Cockpit Chess");
   });
 
-  it("passes through a configured name via the canonical web schema", async () => {
+  it("trims outer whitespace and passes through a configured name via the canonical web schema", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
     const mod = await importServerEnv();
     expect(mod.resolveAppName("Acme")).toBe("Acme");
+    expect(mod.resolveAppName("  Acme Chess  ")).toBe("Acme Chess");
   });
 
   it("fails fast on names the client schema rejects", async () => {

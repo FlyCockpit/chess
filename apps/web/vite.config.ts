@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 
 import { DEFAULT_LOCALE, LOCALE_CHUNK_PREFIX } from "@cockpit-chess/config/locales";
+import { resolveAppNameValue } from "@cockpit-chess/env/app-name";
 import { loadRootDotenv } from "@cockpit-chess/env/root-env";
 import tailwindcss from "@tailwindcss/vite";
 import { tanstackStart } from "@tanstack/react-start/plugin/vite";
@@ -33,7 +34,7 @@ import { videoWorkerOptions } from "./vite.video-worker";
 const viteKeysBeforeLoad = new Set(
   Object.keys(process.env).filter((key) => key.startsWith("VITE_")),
 );
-const rootEnv = loadRootDotenv().parsed;
+const rootEnv = loadRootDotenv({ includeWebAppName: false }).parsed;
 
 // Drop `VITE_*` keys that the ROOT .env introduced. Client-bundle config is
 // owned by apps/web/.env; a root-file value silently winning over it is a
@@ -123,7 +124,7 @@ export default defineConfig(({ mode }) => {
   // app-local env files (`apps/web/.env*`) that the client runtime uses.
   const envDir = __dirname;
   const env = loadEnv(mode, envDir, "VITE_");
-  const appName = env.VITE_APP_NAME || "Cockpit Chess";
+  const appName = resolveAppNameValue(env.VITE_APP_NAME);
   // The `PORT` fallback exists for hosts that inject a port for the dev server
   // (portless does this per app). A `PORT` that came from the repo-root `.env`
   // is a different variable — it configures apps/server — and honouring it here

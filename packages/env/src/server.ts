@@ -1,4 +1,5 @@
 import { createEnv } from "@t3-oss/env-core";
+import { DEFAULT_APP_NAME } from "./app-name.js";
 import { env as sharedEnv } from "./shared.js";
 import { serverVars } from "./vars/server.js";
 import { webVars } from "./vars/web.js";
@@ -53,7 +54,7 @@ export const SIGNUP_ENABLED: boolean = env.SIGNUP_ENABLED;
 // Empty string counts as unset: the Dockerfile defaults the build arg to ""
 // and always exports the ENV, so "" is the common "not configured" shape.
 export function resolveAppName(raw: string | undefined = process.env.VITE_APP_NAME): string {
-  return webVars.VITE_APP_NAME.parse(raw || undefined) ?? "Cockpit Chess";
+  return webVars.VITE_APP_NAME.parse(raw) ?? DEFAULT_APP_NAME;
 }
 
 // ---------------------------------------------------------------------------

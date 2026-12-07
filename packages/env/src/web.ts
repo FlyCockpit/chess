@@ -1,4 +1,5 @@
 import { createEnv } from "@t3-oss/env-core";
+import { DEFAULT_APP_NAME } from "./app-name.js";
 import { webVars } from "./vars/web.js";
 
 // Narrow type-only shim for `window.location.origin` so this file compiles
@@ -23,7 +24,7 @@ const baseEnv = createEnv({
 export const env = {
   ...baseEnv,
   get VITE_APP_NAME() {
-    return baseEnv.VITE_APP_NAME ?? "Cockpit Chess";
+    return baseEnv.VITE_APP_NAME ?? DEFAULT_APP_NAME;
   },
   get VITE_SERVER_URL() {
     return (

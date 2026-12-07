@@ -185,7 +185,7 @@ admin is set through `ADMIN_EMAILS`; `SIGNUP_ENABLED` defaults to `false`.
 | `VITE_SERVER_URL` | No | `window.location.origin` | Server API origin; leave unset for the default portless/Vite proxy flow. Do not include a path, query, hash, or credentials. |
 | `VITE_DEV_PORT` | No | `3001` | Raw Vite dev-server listen port. Leave unset with portless. |
 | `VITE_DEV_SERVER_URL` | No | `http://localhost:3000` or the `apps/server` hostname from `portless.json` under portless | API origin for the Vite dev proxy. Do not include a path, query, hash, or credentials. |
-| `VITE_APP_NAME` | No | `Cockpit Chess` | App-shell name used in the header, document title, and PWA manifest. Inlined at build time — changing it needs a rebuild, not a restart. |
+| `VITE_APP_NAME` | No | `Cockpit Chess` | App display name used in the header, document title, PWA manifest, `/llms.txt`, and 2FA TOTP issuer (never a short slug). Inlined into the web bundle at build time and carried into the server image — changing it needs a rebuild; existing authenticator entries keep working with their old label until re-added. |
 
 Environment variables are validated at startup by `packages/env` using [t3-env](https://env.t3.gg/) and Zod. The app will fail to start if required variables are missing or malformed.
 

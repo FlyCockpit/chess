@@ -545,7 +545,8 @@ describe("/$lang/setup", () => {
     fixture.twoFactorEnable.mockResolvedValueOnce({
       data: {
         method: "totp",
-        totpURI: "otpauth://totp/CockpitChess:admin@example.test?secret=JBSWY3DPEHPK3PXP",
+        totpURI:
+          "otpauth://totp/Cockpit%20Chess:admin%40example.test?secret=JBSWY3DPEHPK3PXP&issuer=Cockpit%20Chess&image=https%3A%2F%2Fchess.example.test%2Fpwa-512x512.png",
         backupCodes: ["CODE-1", "CODE-2"],
       },
       error: null,
@@ -584,7 +585,8 @@ describe("/$lang/setup", () => {
       method: "totp",
     });
     expect(fixture.totpRendered).toEqual({
-      totpURI: "otpauth://totp/CockpitChess:admin@example.test?secret=JBSWY3DPEHPK3PXP",
+      totpURI:
+        "otpauth://totp/Cockpit%20Chess:admin%40example.test?secret=JBSWY3DPEHPK3PXP&issuer=Cockpit%20Chess&image=https%3A%2F%2Fchess.example.test%2Fpwa-512x512.png",
       backupCodes: ["CODE-1", "CODE-2"],
     });
 

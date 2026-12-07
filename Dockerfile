@@ -105,7 +105,7 @@ RUN find apps/web/src/routes -name '*.js' -delete 2>/dev/null || true
 # build below — they are NOT read at runtime, so they must be present here.
 # Platforms that forward env vars into the Docker build inject them as build
 # args with matching keys. Both are
-# optional; an empty value falls back to the app default (VITE_APP_NAME -> "App",
+# optional; an empty value falls back to the app default (VITE_APP_NAME -> "Cockpit Chess",
 # VITE_SERVER_URL -> window.location.origin). Changing either requires a REBUILD,
 # not just a restart.
 # Worker note: Dockerfile.worker does NOT build the web SPA, so it needs no
@@ -209,6 +209,13 @@ RUN rm -rf node_modules/.pnpm/typescript@* node_modules/.pnpm/@typescript+typesc
 FROM base AS runner
 
 ENV NODE_ENV=production
+# Carry the build-time display name into the runtime image so server-side
+# surfaces (2FA TOTP issuer, /llms.txt) match the baked SPA title/header
+# without requiring operators to duplicate VITE_APP_NAME as a runtime env var.
+# A runtime container env var still overrides this image ENV if set; an empty
+# value falls back to "Cockpit Chess" via resolveAppName().
+ARG VITE_APP_NAME=""
+ENV VITE_APP_NAME=$VITE_APP_NAME
 # Default Node heap cap so the server behaves predictably on small hosts.
 # Deploy-time env always wins (`docker run -e NODE_OPTIONS=…` / the
 # orchestrator's env panel). SSR + Prisma + request handling live on the V8

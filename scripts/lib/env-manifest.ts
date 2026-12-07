@@ -1292,12 +1292,12 @@ export const ENV_VARS: EnvVar[] = [
     group: "web",
     file: "web",
     source: "default",
-    default: "App",
-    // Not a Zod default: web.ts declares this `.optional()` and applies "App"
-    // through a getter on the exported env object.
+    default: "Cockpit Chess",
+    // Not a Zod default: web.ts declares this `.optional()` and applies
+    // "Cockpit Chess" through a getter on the exported env object.
     defaultFrom: "app",
     example: "My Business App",
-    comment: ["Used in the app shell title/header."],
+    comment: ["Used in the app shell title/header, PWA manifest, /llms.txt, and 2FA TOTP issuer."],
   },
   {
     key: "VITE_SERVER_URL",

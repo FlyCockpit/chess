@@ -210,6 +210,7 @@ vi.mock("@cockpit-chess/env/server", () => ({
   SIGNUP_ENABLED: true,
   SSO_ENABLED: false,
   FORCE_SSO: false,
+  resolveAppName: () => "Cockpit Chess",
 }));
 vi.mock("@cockpit-chess/mailer", () => ({
   INTERACTIVE_EMAIL_DELIVERY: {},

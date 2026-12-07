@@ -5,6 +5,7 @@ import {
   ADMIN_EMAILS,
   env,
   FORCE_SSO,
+  resolveAppName,
   SIGNUP_ENABLED,
   SSO_ENABLED,
 } from "@cockpit-chess/env/server";
@@ -64,6 +65,11 @@ import {
 import { isAdminRole } from "./roles.js";
 import { resolveSignupLocale } from "./signup-locale.js";
 import { neutralizeSignUpResponse, SIGN_UP_EMAIL_PATH } from "./signup-response.js";
+import {
+  enforceTwoFactorEnableIssuer,
+  postProcessTwoFactorTotpUriResponse,
+  resolveTwoFactorIssuer,
+} from "./two-factor-issuer.js";
 import { TWO_FACTOR_ALLOW_PASSWORDLESS_ENROLLMENT } from "./two-factor-policy.js";
 import {
   BOOTSTRAP_TOKEN_IDENTIFIER,
@@ -88,6 +94,11 @@ const cookieConfig = resolveAuthCookieConfig({
 // The web app's origin: CORS_ORIGIN when the SPA is served from a different
 // host than this API, else the API origin itself (single-origin deploys).
 const webOrigin = env.CORS_ORIGIN ?? env.BETTER_AUTH_URL;
+// TOTP issuer label derived from the deployment's configured display name
+// (`VITE_APP_NAME`, defaulting to "Cockpit Chess"). Passed to both `appName`
+// (for `/two-factor/get-totp-uri`) and `twoFactor({ issuer })`, and enforced
+// on every emitted `otpauth://` URI alongside the deployment logo `image=`.
+const twoFactorIssuer = resolveTwoFactorIssuer(resolveAppName());
 
 // Better-Auth emits "user input failed validation" cases (wrong password, unknown
 // email, unverified email, etc.) at level=error. Those are normal end-user mistakes,
@@ -142,6 +153,7 @@ export const drainVerificationEmailDeliveries = verificationEmailDelivery.drain;
 export const pendingVerificationEmailDeliveries = verificationEmailDelivery.inFlightCount;
 
 export const auth = betterAuth({
+  appName: twoFactorIssuer,
   // Global adapter transactions remain off for signup locale visibility and SMTP.
   // Only reset consumption/password commit is transactional; activation writes
   // use short transactions on the same password → CLI → setup lock order.
@@ -438,6 +450,7 @@ export const auth = betterAuth({
       }
       // Identity must match before the reset pre-sweep revokes anything.
       await revokeCredentialsBeforePasswordReset(ctx);
+      return enforceTwoFactorEnableIssuer(ctx, twoFactorIssuer);
     }),
     // A password change that signs out other devices (the web settings form
     // always asks for that) means "my old password may have leaked": revoke
@@ -456,6 +469,11 @@ export const auth = betterAuth({
       if (ctx.path === SIGN_UP_EMAIL_PATH) {
         return neutralizeSignUpResponse(ctx, { signupEnabled: SIGNUP_ENABLED });
       }
+      const totpResponse = postProcessTwoFactorTotpUriResponse(ctx, {
+        issuer: twoFactorIssuer,
+        origin: webOrigin,
+      });
+      if (totpResponse !== undefined) return totpResponse;
       // The admin plugin only writes the password. Its successful result is
       // the authorization proof: never sweep from the untrusted body before
       // the endpoint has checked the administrator's permission.
@@ -483,7 +501,7 @@ export const auth = betterAuth({
       defaultRole: "user",
     }),
     twoFactor({
-      issuer: "Cockpit Chess",
+      issuer: twoFactorIssuer,
       // SSO-only users have no credential password to confirm. Better Auth
       // still requires a password whenever a credential account exists, so
       // this lets an authenticated SSO session enroll without weakening the

@@ -275,6 +275,28 @@ test("SETUP_KEY is a server-only pass-through that stays off the fill-in checkli
   }
 });
 
+test("VITE_APP_NAME reaches the server build and runtime while staying optional and off worker", () => {
+  for (const topology of ["app", "app-worker"] as const) {
+    for (const backups of [false, true] as const) {
+      const config = generateDokployConfig({ ...defaults, topology, backups });
+      const compose = generateDokployCompose({ ...defaults, topology, backups });
+      const serverBlock = block(compose, "server");
+      assert.match(serverBlock, /^ {8}VITE_APP_NAME: \$\{VITE_APP_NAME:-\}$/m);
+      assert.match(serverBlock, /^ {6}VITE_APP_NAME: "\$\{VITE_APP_NAME:-\}"$/m);
+      assert.equal(config.compose.environmentVariables.server?.includes("VITE_APP_NAME"), false);
+      assert.equal("VITE_APP_NAME" in config.environmentVariablesToSetOnce, false);
+      assert.ok(config.optionalEnvironmentKeys.server.includes("VITE_APP_NAME"));
+      if (topology === "app-worker") {
+        assert.doesNotMatch(block(compose, "worker"), /VITE_APP_NAME/);
+        assert.equal(config.optionalEnvironmentKeys.worker?.includes("VITE_APP_NAME"), false);
+      }
+      if (backups) {
+        assert.doesNotMatch(block(compose, "backup"), /VITE_APP_NAME/);
+      }
+    }
+  }
+});
+
 test("new deployments require no backup settings, volume or sidecar", () => {
   for (const topology of ["app", "app-worker"] as const) {
     const config = generateDokployConfig({ ...defaults, topology });

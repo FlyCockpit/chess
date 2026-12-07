@@ -1,7 +1,13 @@
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { runInNewContext } from "node:vm";
+import { resolveAppNameValue } from "@cockpit-chess/env/app-name";
 import { describe, expect, it, vi } from "vitest";
+import {
+  enforceTwoFactorEnableIssuer,
+  postProcessTwoFactorTotpUriResponse,
+  resolveTwoFactorIssuer,
+} from "./two-factor-issuer";
 
 // Capture the options object handed to `betterAuth` without constructing a
 // real instance (which would need a database adapter and a validated env).
@@ -43,12 +49,15 @@ vi.mock("./password-reset-links.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./password-reset-links")>()),
   recordResetLinkMailed,
 }));
+const twoFactorPlugin = vi.hoisted(() =>
+  vi.fn((_options?: { issuer?: string }) => ({ id: "two-factor" })),
+);
 vi.mock("better-auth/plugins", async (importOriginal) => ({
   admin: () => ({ id: "admin" }),
   deviceAuthorization: (await importOriginal<typeof import("better-auth/plugins")>())
     .deviceAuthorization,
   genericOAuth: () => ({ id: "generic-oauth" }),
-  twoFactor: () => ({ id: "two-factor" }),
+  twoFactor: twoFactorPlugin,
 }));
 vi.mock("@better-auth/api-key", () => ({ apiKey: () => ({ id: "api-key" }) }));
 // The account-activation after-hooks (account-activation.ts) run their
@@ -184,10 +193,12 @@ const envState = vi.hoisted(() => ({
   signupEnabled: true,
   adminEmails: new Set<string>(),
   emailConfigured: false,
+  appName: undefined as string | undefined,
 }));
 vi.mock("@cockpit-chess/env/server", () => ({
   ADMIN_EMAILS: envState.adminEmails,
   FORCE_SSO: false,
+  resolveAppName: () => resolveAppNameValue(envState.appName),
   get SIGNUP_ENABLED() {
     return envState.signupEnabled;
   },
@@ -251,6 +262,7 @@ const { expectedIdentity } = await vi.importActual<{
 }>(new URL("../../../apps/server/src/expected-identity.ts", import.meta.url).pathname);
 
 type CapturedOptions = {
+  appName?: string;
   database?: ReturnType<typeof import("./credential-setup-adapter").createCredentialSetupAdapter>;
   emailAndPassword?: {
     requireEmailVerification?: boolean;
@@ -334,7 +346,14 @@ type CapturedOptions = {
 };
 
 const options = betterAuth.mock.calls[0]?.[0] as CapturedOptions;
+const initialTwoFactorOptions = twoFactorPlugin.mock.calls[0]?.[0] as
+  | { issuer?: string }
+  | undefined;
 describe("Better-Auth config", () => {
+  it("wires the resolved deployment display name into Better-Auth appName and twoFactor issuer", () => {
+    expect(options.appName).toBe("Cockpit Chess");
+    expect(initialTwoFactorOptions?.issuer).toBe("Cockpit Chess");
+  });
   it("keeps primary authentication proof server-owned and nullable", () => {
     expect(options.session?.additionalFields?.authenticatedAt).toEqual({
       type: "date",
@@ -2937,5 +2956,352 @@ describe("real-handler verification email off-path delivery", () => {
       envState.emailConfigured = false;
       envState.signupEnabled = false;
     }
+  }, 15_000);
+});
+
+describe("Two-factor TOTP URI issuer and logo image parameter (real Better Auth)", () => {
+  it("exercises production hooks.before + hooks.after on real Better Auth (with/without body.issuer, rotated cookies, error pass-through, and direct API)", async () => {
+    const { betterAuth: realBetterAuth } =
+      await vi.importActual<typeof import("better-auth")>("better-auth");
+    const { createAuthMiddleware: realCreateAuthMiddleware } =
+      await vi.importActual<typeof import("better-auth/api")>("better-auth/api");
+    const { memoryAdapter } = await import("better-auth/adapters/memory");
+    const { twoFactor: realTwoFactor } =
+      await vi.importActual<typeof import("better-auth/plugins")>("better-auth/plugins");
+    const { symmetricDecrypt } = await import("better-auth/crypto");
+
+    const before = options.hooks?.before;
+    const after = options.hooks?.after;
+    if (!before || !after) throw new Error("production auth hooks missing");
+
+    const PASSWORD = "correct-horse-battery-staple";
+    const cookiesOf = (res: Response) =>
+      res.headers
+        .getSetCookie()
+        .map((c) => c.split(";")[0])
+        .join("; ");
+
+    const db: Record<string, Record<string, unknown>[]> = {
+      user: [],
+      account: [],
+      session: [],
+      twoFactor: [],
+      verification: [],
+    };
+    const prevSignupEnabled = envState.signupEnabled;
+    envState.signupEnabled = true;
+    prismaStub.memory.db = db;
+    try {
+      const prodAuth = realBetterAuth({
+        appName: options.appName,
+        baseURL: "https://app.example.test",
+        secret: "disposable-unit-test-key-for-password-pepper",
+        database: memoryAdapter(db),
+        advanced: options.advanced,
+        emailAndPassword: { enabled: true, requireEmailVerification: false },
+        rateLimit: { enabled: false },
+        hooks: {
+          before: realCreateAuthMiddleware(
+            before as Parameters<typeof realCreateAuthMiddleware>[0],
+          ),
+          after: realCreateAuthMiddleware(after as Parameters<typeof realCreateAuthMiddleware>[0]),
+        },
+        plugins: [realTwoFactor({ issuer: initialTwoFactorOptions?.issuer ?? "Cockpit Chess" })],
+      });
+
+      const signUpUser = async (email: string) => {
+        const res = await prodAuth.handler(
+          new Request("https://app.example.test/api/auth/sign-up/email", {
+            method: "POST",
+            headers: { "content-type": "application/json", origin: "https://app.example.test" },
+            body: JSON.stringify({ name: "Prod Hook User", email, password: PASSWORD }),
+          }),
+        );
+        expect(res.status).toBe(200);
+        return cookiesOf(res);
+      };
+
+      // Case A: `/two-factor/enable` WITH spoofed `body.issuer` — production
+      // `hooks.before` validates the DB session, sets `ctx.context.session`,
+      // and returns `{ context: { body } }`; verify session preservation,
+      // post-processed `totpURI`, and rotated-cookie usability after TOTP verify.
+      const cookieA = await signUpUser("spoof-hook@example.test");
+      const enableWithSpoof = await prodAuth.handler(
+        new Request("https://app.example.test/api/auth/two-factor/enable", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            origin: "https://app.example.test",
+            cookie: cookieA,
+          },
+          body: JSON.stringify({ password: PASSWORD, issuer: "evil:slug" }),
+        }),
+      );
+      expect(enableWithSpoof.status).toBe(200);
+      const { totpURI: uriA } = (await enableWithSpoof.json()) as { totpURI: string };
+      expect(uriA).toContain("otpauth://totp/Cockpit%20Chess:spoof-hook%40example.test?");
+      expect(uriA).toContain("issuer=Cockpit%20Chess");
+      expect(uriA).toContain("image=https%3A%2F%2Fapp.example.test%2Fpwa-512x512.png");
+
+      // Session remains valid across `/two-factor/enable` and rotates on `/two-factor/verify-totp`.
+      const prodCtx = await prodAuth.$context;
+      const factorRowA = db.twoFactor?.[0] as { secret: string };
+      const decryptedA = await symmetricDecrypt({
+        key: prodCtx.secretConfig,
+        data: factorRowA.secret,
+      });
+      const { code: verifyCodeA } = await prodAuth.api.generateTOTP({
+        body: { secret: decryptedA },
+      });
+      const verifyA = await prodAuth.handler(
+        new Request("https://app.example.test/api/auth/two-factor/verify-totp", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            origin: "https://app.example.test",
+            cookie: cookieA,
+          },
+          body: JSON.stringify({ code: verifyCodeA }),
+        }),
+      );
+      expect(verifyA.status).toBe(200);
+      const activeCookieA = cookiesOf(verifyA) || cookieA;
+      expect(activeCookieA).toContain("__Host-better-auth.session_token=");
+
+      // Active cookie remains usable for `/get-session` and `/two-factor/get-totp-uri`.
+      const sessionCheckA = await prodAuth.handler(
+        new Request("https://app.example.test/api/auth/get-session", {
+          method: "GET",
+          headers: { cookie: activeCookieA },
+        }),
+      );
+      expect(sessionCheckA.status).toBe(200);
+      expect(await sessionCheckA.json()).toMatchObject({
+        user: { email: "spoof-hook@example.test" },
+      });
+
+      const getUriA = await prodAuth.handler(
+        new Request("https://app.example.test/api/auth/two-factor/get-totp-uri", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            origin: "https://app.example.test",
+            cookie: activeCookieA,
+          },
+          body: JSON.stringify({ password: PASSWORD }),
+        }),
+      );
+      expect(getUriA.status).toBe(200);
+      expect(((await getUriA.json()) as { totpURI: string }).totpURI).toBe(uriA);
+
+      // Case B: `/two-factor/enable` WITHOUT `body.issuer` (returns undefined
+      // from `enforceTwoFactorEnableIssuer`) via direct server API and HTTP.
+      const cookieB = await signUpUser("plain-hook@example.test");
+      const enablePlain = await prodAuth.api.enableTwoFactor({
+        body: { password: PASSWORD },
+        headers: new Headers({ cookie: cookieB }),
+      });
+      if (!("totpURI" in enablePlain)) throw new Error("expected totpURI in enableTwoFactor");
+      expect(enablePlain.totpURI).toContain(
+        "otpauth://totp/Cockpit%20Chess:plain-hook%40example.test?",
+      );
+      expect(enablePlain.totpURI).toContain("issuer=Cockpit%20Chess");
+      expect(enablePlain.totpURI).toContain(
+        "image=https%3A%2F%2Fapp.example.test%2Fpwa-512x512.png",
+      );
+
+      // Case C: Error responses pass through untouched on both HTTP and direct API.
+      const unauthRes = await prodAuth.handler(
+        new Request("https://app.example.test/api/auth/two-factor/enable", {
+          method: "POST",
+          headers: { "content-type": "application/json", origin: "https://app.example.test" },
+          body: JSON.stringify({ password: PASSWORD, issuer: "evil:slug" }),
+        }),
+      );
+      expect(unauthRes.status).toBe(401);
+
+      const wrongPwRes = await prodAuth.handler(
+        new Request("https://app.example.test/api/auth/two-factor/get-totp-uri", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            origin: "https://app.example.test",
+            cookie: activeCookieA,
+          },
+          body: JSON.stringify({ password: "wrong-password-12345" }),
+        }),
+      );
+      expect(wrongPwRes.status).toBeGreaterThanOrEqual(400);
+      expect(wrongPwRes.status).toBeLessThan(500);
+
+      await expect(
+        prodAuth.api.getTOTPURI({
+          body: { password: "wrong-password-12345" },
+          headers: new Headers({ cookie: activeCookieA }),
+        }),
+      ).rejects.toThrow();
+    } finally {
+      envState.signupEnabled = prevSignupEnabled;
+      prismaStub.memory.db = null;
+    }
+  }, 15_000);
+
+  it("emits custom display names and cross-origin image=, and preserves existing enrolments across issuer changes", async () => {
+    const { betterAuth: realBetterAuth } =
+      await vi.importActual<typeof import("better-auth")>("better-auth");
+    const { createAuthMiddleware: realCreateAuthMiddleware } =
+      await vi.importActual<typeof import("better-auth/api")>("better-auth/api");
+    const { memoryAdapter } = await import("better-auth/adapters/memory");
+    const { twoFactor: realTwoFactor } =
+      await vi.importActual<typeof import("better-auth/plugins")>("better-auth/plugins");
+    const { symmetricDecrypt } = await import("better-auth/crypto");
+
+    const SECRET = "disposable-issuer-test-secret-with-plenty-of-entropy";
+    const PASSWORD = "correct-horse-battery-staple";
+    const cookiesOf = (res: Response) =>
+      res.headers
+        .getSetCookie()
+        .map((c) => c.split(";")[0])
+        .join("; ");
+
+    const makeAuth = (
+      db: Record<string, Record<string, unknown>[]>,
+      cfg: { displayName?: string; baseURL?: string; webOrigin?: string },
+    ) => {
+      const issuer = resolveTwoFactorIssuer(cfg.displayName);
+      const baseURL = cfg.baseURL ?? "https://app.example.test";
+      const webOrigin = cfg.webOrigin ?? baseURL;
+      return realBetterAuth({
+        appName: issuer,
+        baseURL,
+        secret: SECRET,
+        database: memoryAdapter(db),
+        advanced: options.advanced,
+        emailAndPassword: { enabled: true, requireEmailVerification: false },
+        rateLimit: { enabled: false },
+        hooks: {
+          before: realCreateAuthMiddleware(async (ctx) =>
+            enforceTwoFactorEnableIssuer(ctx, issuer),
+          ),
+          after: realCreateAuthMiddleware(async (ctx) =>
+            postProcessTwoFactorTotpUriResponse(ctx, { issuer, origin: webOrigin }),
+          ),
+        },
+        plugins: [realTwoFactor({ issuer })],
+      });
+    };
+
+    // Existing enrolment created under an earlier issuer keeps verifying after
+    // switching to a custom display name (including colon stripping) and a
+    // distinct cross-origin web host (`CORS_ORIGIN`).
+    const sharedDb: Record<string, Record<string, unknown>[]> = {
+      user: [],
+      account: [],
+      session: [],
+      twoFactor: [],
+      verification: [],
+    };
+    const legacyAuth = makeAuth(sharedDb, { displayName: "Cockpit Chess" });
+    const legacySignUp = await legacyAuth.handler(
+      new Request("https://app.example.test/api/auth/sign-up/email", {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: "https://app.example.test" },
+        body: JSON.stringify({
+          name: "Existing User",
+          email: "existing@example.test",
+          password: PASSWORD,
+        }),
+      }),
+    );
+    expect(legacySignUp.status).toBe(200);
+    const legacyCookie = cookiesOf(legacySignUp);
+    const legacyEnable = await legacyAuth.handler(
+      new Request("https://app.example.test/api/auth/two-factor/enable", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin: "https://app.example.test",
+          cookie: legacyCookie,
+        },
+        body: JSON.stringify({ password: PASSWORD }),
+      }),
+    );
+    expect(legacyEnable.status).toBe(200);
+    const legacyEnrolledCookie = cookiesOf(legacyEnable) || legacyCookie;
+    const legacyCtx = await legacyAuth.$context;
+    const legacyRow = sharedDb.twoFactor?.[0] as { secret: string };
+    const decryptedSecret = await symmetricDecrypt({
+      key: legacyCtx.secretConfig,
+      data: legacyRow.secret,
+    });
+    const { code: confirmCode } = await legacyAuth.api.generateTOTP({
+      body: { secret: decryptedSecret },
+    });
+    const legacyConfirm = await legacyAuth.handler(
+      new Request("https://app.example.test/api/auth/two-factor/verify-totp", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin: "https://app.example.test",
+          cookie: legacyEnrolledCookie,
+        },
+        body: JSON.stringify({ code: confirmCode }),
+      }),
+    );
+    expect(legacyConfirm.status).toBe(200);
+
+    // Switch deployment to a custom display name containing ":" and "&", plus a
+    // dedicated web origin: cookies stay `__Host-better-auth.*`, existing TOTP
+    // codes still verify, and newly emitted URIs carry the new issuer + icon URL.
+    const customAuth = makeAuth(sharedDb, {
+      displayName: "Acme: Chess & Tactics",
+      baseURL: "https://api.example.test",
+      webOrigin: "https://web.example.test",
+    });
+    const customCtx = await customAuth.$context;
+    expect(customCtx.createAuthCookie("session_token").name).toBe(
+      "__Host-better-auth.session_token",
+    );
+
+    const signInChallenge = await customAuth.handler(
+      new Request("https://api.example.test/api/auth/sign-in/email", {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: "https://api.example.test" },
+        body: JSON.stringify({ email: "existing@example.test", password: PASSWORD }),
+      }),
+    );
+    expect(signInChallenge.status).toBe(200);
+    expect(await signInChallenge.json()).toMatchObject({ twoFactorRedirect: true });
+    const challengeCookie = cookiesOf(signInChallenge);
+    const { code: loginCode } = await customAuth.api.generateTOTP({
+      body: { secret: decryptedSecret },
+    });
+    const verified = await customAuth.handler(
+      new Request("https://api.example.test/api/auth/two-factor/verify-totp", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin: "https://api.example.test",
+          cookie: challengeCookie,
+        },
+        body: JSON.stringify({ code: loginCode }),
+      }),
+    );
+    expect(verified.status).toBe(200);
+    const customSessionCookie = cookiesOf(verified);
+
+    // Direct server API (`auth.api.getTOTPURI`) also receives the post-processed URI.
+    const directUri = await customAuth.api.getTOTPURI({
+      body: { password: PASSWORD },
+      headers: new Headers({ cookie: customSessionCookie }),
+    });
+    expect(directUri.totpURI).toContain(
+      "otpauth://totp/Acme%20Chess%20%26%20Tactics:existing%40example.test?",
+    );
+    expect(directUri.totpURI).toContain("issuer=Acme%20Chess%20%26%20Tactics");
+    expect(directUri.totpURI).toContain("image=https%3A%2F%2Fweb.example.test%2Fpwa-512x512.png");
+    const parsedCustom = new URL(directUri.totpURI);
+    expect(parsedCustom.searchParams.get("issuer")).toBe("Acme Chess & Tactics");
+    expect(parsedCustom.searchParams.get("image")).toBe("https://web.example.test/pwa-512x512.png");
   }, 15_000);
 });
