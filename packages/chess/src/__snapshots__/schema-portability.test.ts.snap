@@ -220,6 +220,10 @@ exports[`advertises the full tool list over openai-responses for google/gemini-3
   {
     "description": "Ask Stockfish to evaluate the authoritative CURRENT position. Scores use White's perspective: positive cp favors White; negative favors Black. Search has a fixed node allowance and limited calls per turn.",
     "name": "engine_eval",
+    "parameters": {
+      "properties": {},
+      "type": "object",
+    },
     "strict": false,
     "type": "function",
   },

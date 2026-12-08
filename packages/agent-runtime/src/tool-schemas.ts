@@ -106,7 +106,7 @@ const checkNode = (node: unknown, path: string, issues: string[], root = false):
     if (!isJsonObject(node.properties)) {
       issues.push(`${path}: object without \`properties\` — use z.object() with named fields`);
     } else if (!root && Object.keys(node.properties).length === 0) {
-      // Only an argument-less tool's ROOT may be empty: the Gemini wire drops it.
+      // Only an argument-less tool's ROOT may be empty: lowering handles it per wire.
       issues.push(`${path}: empty object (z.object({})) — Gemini rejects it; remove the field`);
     } else {
       for (const [name, child] of Object.entries(node.properties)) {
@@ -299,23 +299,20 @@ const isEmptyObjectSchema = (schema: unknown): boolean =>
 
 /**
  * Lower one wire-format function tool for Gemini, in place: the schema per
- * {@link lowerSchemaForGemini}, strict mode off (the lowered schema is no longer
- * strict-shaped), and an argument-less tool sent with no `parameters` at all,
- * because Gemini rejects an object schema with empty `properties`.
- *
- * Strict mode off is spelled per wire: Chat Completions defaults to
- * non-strict, so `strict` is dropped; Responses may treat a missing `strict` as
- * `true`, so it is sent as `false` there.
+ * {@link lowerSchemaForGemini} and strict mode off. Chat Completions drops
+ * `strict` and omits `parameters` for an argument-less tool. Responses sends
+ * `strict: false` and requires a `parameters` schema even for an argument-less tool.
  */
 const lowerFunctionForGemini = (fn: JsonObject, wire: "chat" | "responses"): void => {
   if (wire === "responses") fn.strict = false;
   else delete fn.strict;
-  if (!("parameters" in fn)) return;
-  if (fn.parameters === null || isEmptyObjectSchema(fn.parameters)) {
-    delete fn.parameters;
+  const parameters = fn.parameters;
+  if (parameters === undefined || parameters === null || isEmptyObjectSchema(parameters)) {
+    if (wire === "responses") fn.parameters = { type: "object", properties: {} };
+    else delete fn.parameters;
     return;
   }
-  fn.parameters = lowerSchemaForGemini(fn.parameters);
+  fn.parameters = lowerSchemaForGemini(parameters);
 };
 
 /**

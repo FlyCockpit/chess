@@ -83,9 +83,10 @@ converter.
 
 For Gemini targets on OpenRouter, Chat Completions, or Responses, the runtime
 rewrites the serialized tool schemas before dispatch. It keeps Gemini's schema
-fields, expresses nullability as `nullable: true`, and omits `parameters` for
-argument-less tools. Chat Completions and OpenRouter omit `strict` and
-Responses sends `strict: false`. Caching can be disabled independently.
+fields and expresses nullability as `nullable: true`. Chat Completions and
+OpenRouter omit `strict` and omit `parameters` for argument-less tools.
+Responses sends `strict: false` and uses `{"type":"object","properties":{}}`
+for argument-less tools. Caching can be disabled independently.
 Use a Gemini model ID, a `google/*` route, or a Google Gemini or Vertex API
 host so the runtime can identify the target. An opaque alias hides the model
 family. Zod continues to enforce constraints when a wire drops them.

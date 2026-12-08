@@ -799,6 +799,7 @@ describe("prompt caching on the wire", () => {
               type: "function",
               name: "engine_eval",
               description: "Evaluate the board.",
+              parameters: { type: "object", properties: {} },
               strict: false,
             }
           : {
