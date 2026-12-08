@@ -753,6 +753,68 @@ describe("prompt caching on the wire", () => {
     expect(countCacheControls(anthropic[0]?.body)).toBe(0);
   });
 
+  it.each([
+    ["openrouter", "google/gemini-3-flash", 1],
+    ["openai-chat", "google/gemini-3-flash", 1],
+    ["openai-responses", "google/gemini-3-flash", 0],
+    ["openrouter", "google/gemma-4-27b-it", 0],
+  ] as const)(
+    "lowers %s schemas for %s before privacy and durable authorization",
+    async (provider, model, expectedCacheControls) => {
+      const protocol = provider === "openrouter" ? "openai-chat" : provider;
+      const requests = captureHttp(() => responseFor(protocol, false));
+      const authorized: unknown[] = [];
+      const result = await runAgentLoop({
+        ...options(protocol),
+        cacheKey: "gemini-prefix",
+        tools: [
+          {
+            name: "engine_eval",
+            description: "Evaluate the board.",
+            inputSchema: z.strictObject({}),
+            maxResultChars: 100,
+            execute: () => null,
+          },
+        ],
+        model: {
+          ...options(protocol).model,
+          provider,
+          model,
+          baseUrl: "https://openrouter.ai/api/v1",
+          dataCollection: "deny",
+          authorizeRequest: async ({ body }) => {
+            authorized.push(JSON.parse(body));
+            return undefined;
+          },
+        },
+      });
+      expect(result.stopReason).toBe("completed");
+      const request = requests[0];
+      expect(requests).toHaveLength(1);
+      expect(authorized).toEqual([request?.body]);
+      expect(request?.body.provider).toEqual({ data_collection: "deny" });
+      expect(request?.body.tools).toEqual([
+        provider === "openai-responses"
+          ? {
+              type: "function",
+              name: "engine_eval",
+              description: "Evaluate the board.",
+              strict: false,
+            }
+          : {
+              type: "function",
+              function: { name: "engine_eval", description: "Evaluate the board." },
+            },
+      ]);
+      if (provider === "openrouter") {
+        expect(request?.body.session_id).toBe("gemini-prefix");
+      } else {
+        expect(request?.headers.get("x-session-id")).toBe("gemini-prefix");
+      }
+      expect(countCacheControls(request?.body)).toBe(expectedCacheControls);
+    },
+  );
+
   it("caches the native Anthropic prefix by default", async () => {
     const requests = captureHttp(() => anthropicResponse(false));
     await runAgentLoop({ ...options("anthropic"), tools: [legalMovesTool] });

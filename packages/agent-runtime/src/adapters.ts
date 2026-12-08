@@ -11,6 +11,7 @@ import {
   responseJsonUsage,
   responseUsage,
 } from "./response-identity";
+import { withGeminiToolSchemas } from "./tool-schemas";
 import type { AgentModel } from "./types";
 
 type OpenAIModel = Parameters<typeof createOpenaiChat>[0];
@@ -23,7 +24,18 @@ type OpenRouterConfig = NonNullable<Parameters<typeof createOpenRouterText>[2]>;
  * Anthropic models routed through OpenRouter; the SDK slug is `anthropic/<model>`.
  */
 const isAnthropicModel = (model: string): boolean => model.startsWith("anthropic/");
-const isGeminiModel = (model: string): boolean => /^~?google\/gemini-/.test(model);
+const GEMINI_API_HOST = /(^|[.-])(generativelanguage|aiplatform)\.googleapis\.com$/i;
+
+export const isGeminiModel = ({ provider, model, baseUrl }: AgentModel): boolean => {
+  if (provider === "anthropic") return false;
+  if (/^~?google\//i.test(model) || /(^|[^a-z0-9])gemini/i.test(model)) return true;
+  if (!baseUrl) return false;
+  try {
+    return GEMINI_API_HOST.test(new URL(baseUrl).hostname);
+  } catch {
+    return false;
+  }
+};
 
 /** Native Chat Completions bypasses the OpenRouter SDK's beforeRequest hook. */
 const geminiGatewayFetch =
@@ -207,6 +219,10 @@ export const createModelAdapter = (
   cache?: AdapterCacheOptions,
   onResponseIdentity?: (value: ResponseIdentity) => void,
 ): ModelAdapter => {
+  const gemini = isGeminiModel(model);
+  // This cache breakpoint is specific to OpenRouter's Gemini routes. Schema
+  // lowering also applies to compatible hosts and other Google model routes.
+  const geminiCacheRoute = /^~?google\/gemini-/.test(model.model);
   if (model.provider === "openrouter") {
     // Prompt caching for Anthropic-via-OpenRouter needs `cache_control: { type: "ephemeral" }`
     // breakpoints on the system + tool-schema content blocks. The installed
@@ -222,10 +238,11 @@ export const createModelAdapter = (
     const config: OpenRouterConfig = { retryConfig: { strategy: "none" } };
     if (model.baseUrl) config.serverURL = model.baseUrl;
     const cachesAnthropic = cachingEnabled && isAnthropicModel(model.model);
-    const cachesGemini = cachingEnabled && isGeminiModel(model.model);
+    const cachesGemini = cachingEnabled && geminiCacheRoute;
     const caches = cachesAnthropic || cachesGemini;
     if (
       caches ||
+      gemini ||
       model.headers ||
       model.beforeDispatch ||
       model.authorizeRequest ||
@@ -235,9 +252,10 @@ export const createModelAdapter = (
     ) {
       const guardedWire = guardedFetch(model);
       const wire = privacyFetch(model, guardedWire) ?? guardedWire;
-      const fetcher = onResponseIdentity
+      const identifiedWire = onResponseIdentity
         ? responseIdentityFetch(model.provider, onResponseIdentity, wire)
         : wire;
+      const fetcher = gemini ? withGeminiToolSchemas(identifiedWire) : identifiedWire;
       const httpClient = caches
         ? createAnthropicCacheHttpClient(HTTPClient, cachesGemini ? "gemini" : "anthropic", fetcher)
         : new HTTPClient({ fetcher });
@@ -298,18 +316,20 @@ export const createModelAdapter = (
   const factory = model.provider === "openai-chat" ? createOpenaiChatCompletions : createOpenaiChat;
   const guardedWire = guardedFetch(model);
   const wire = privacyFetch(model, guardedWire) ?? guardedWire;
+  const schemaWire = gemini ? withGeminiToolSchemas(wire) : wire;
   const gatewayFetch =
     model.provider === "openai-chat" &&
     (cache?.enabled ?? true) &&
-    isGeminiModel(model.model) &&
+    geminiCacheRoute &&
     model.baseUrl &&
     new URL(model.baseUrl).hostname === "openrouter.ai"
-      ? geminiGatewayFetch(wire)
-      : model.beforeDispatch ||
+      ? geminiGatewayFetch(schemaWire)
+      : gemini ||
+          model.beforeDispatch ||
           model.authorizeRequest ||
           model.dispatchGuard ||
           model.dataCollection
-        ? wire
+        ? schemaWire
         : undefined;
   const baseFetch = onResponseIdentity
     ? responseIdentityFetch(model.provider, onResponseIdentity, gatewayFetch)

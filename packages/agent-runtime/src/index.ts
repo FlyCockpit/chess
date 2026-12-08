@@ -3,6 +3,7 @@
 export { AgentRuntimeError, FatalToolError } from "./errors";
 export { runAgentLoop } from "./loop";
 export { classifyModelError } from "./retry";
+export { assertPortableToolSchema } from "./tool-schemas";
 export { defineTool } from "./tools";
 export type {
   AgentLoopOptions,

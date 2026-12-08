@@ -57,3 +57,44 @@ JSON preserves the full pin. PGN includes `CockpitVersion`, `CockpitPromptVersio
 `CockpitPromptHash` and `CockpitPromptApplied` tags. Existing video/share renderers
 consume the current archive shape. There is no compatibility rollout or rollback
 reader contract for prerelease dumps.
+
+## Portable tool schemas
+
+Every turn advertises the full set of tools enabled for the match. A provider
+that rejects one definition can reject a turn even when the model would never
+call that tool. The agent runtime's `defineTool` uses
+`assertPortableToolSchema` to check each canonical Zod input.
+
+| Rule | Zod spelling |
+| --- | --- |
+| Use a plain object at the root and named fields in nested objects | `z.object()` or `z.strictObject()`. Avoid records, loose objects, root unions, and empty nested objects. |
+| Use names of at most 64 characters, starting with a letter or underscore | Tool names may also contain digits and hyphens after the first character. Field names may also contain digits after the first character. |
+| Make omittable fields optional | `.optional()`. Avoid nullables, type arrays, and unions that emit them. |
+| Use string enums, even for a single value | `z.enum(["value"])`. Literals emit `const`. |
+| Give every field a concrete type and every integer explicit bounds | `.int().min(0).max(1000)`. Use arrays with a single item schema in place of tuples. |
+| Keep alternate shapes flat | Prefer an object with a string enum discriminator to intersections, discriminated unions, or recursive schemas. |
+
+The canonical inputs drive Zod validation and the pinned prompt manifest.
+The SDKs derive each request's wire schema from them. OpenAI Chat Completions
+and Responses use TanStack's strict conversion, with all keys required and
+optional keys widened to allow null. TanStack removes those synthesized
+nulls before Zod validates a model call. Anthropic Messages uses its own
+converter.
+
+For Gemini targets on OpenRouter, Chat Completions, or Responses, the runtime
+rewrites the serialized tool schemas before dispatch. It keeps Gemini's schema
+fields, expresses nullability as `nullable: true`, and omits `parameters` for
+argument-less tools. Chat Completions and OpenRouter omit `strict` and
+Responses sends `strict: false`. Caching can be disabled independently.
+Use a Gemini model ID, a `google/*` route, or a Google Gemini or Vertex API
+host so the runtime can identify the target. An opaque alias hides the model
+family. Zod continues to enforce constraints when a wire drops them.
+
+The offline schema portability snapshots record the actual tool lists on
+all four wires. The live smoke test makes one short turn per configured
+model and wire with every tool attached. It is excluded from the default
+suite. Run it locally with a valid OpenRouter key in the model env file.
+
+```sh
+(set -a; . ~/.config/flycockpit/model.env; set +a; pnpm -F @cockpit-chess/chess test:live)
+```

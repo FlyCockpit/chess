@@ -10,6 +10,6 @@ export default defineConfig({
     environment: "node",
     passWithNoTests: true,
     setupFiles: [testIoGuard],
-    exclude: [...configDefaults.exclude, "**/dist/**", "**/dev-dist/**"],
+    exclude: [...configDefaults.exclude, "**/dist/**", "**/dev-dist/**", "**/*.live.test.ts"],
   },
 });

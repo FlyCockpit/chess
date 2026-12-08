@@ -1,0 +1,402 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`advertises the full tool list over anthropic for gemini-lookalike 1`] = `
+[
+  {
+    "description": "Read the authoritative current position in a different representation.",
+    "input_schema": {
+      "properties": {
+        "representation": {
+          "enum": [
+            "fen",
+            "ascii",
+            "pieces",
+          ],
+          "type": "string",
+        },
+      },
+      "required": [
+        "representation",
+      ],
+      "type": "object",
+    },
+    "name": "board",
+  },
+  {
+    "description": "List legal UCI moves for the current board, optionally for one square.",
+    "input_schema": {
+      "properties": {
+        "square": {
+          "pattern": "^[a-h][1-8]$",
+          "type": "string",
+        },
+      },
+      "required": [],
+      "type": "object",
+    },
+    "name": "legal_moves",
+  },
+  {
+    "cache_control": {
+      "type": "ephemeral",
+    },
+    "description": "Ask Stockfish to evaluate the authoritative CURRENT position. Scores use White's perspective: positive cp favors White; negative favors Black. Search has a fixed node allowance and limited calls per turn.",
+    "input_schema": {
+      "properties": {},
+      "required": [],
+      "type": "object",
+    },
+    "name": "engine_eval",
+  },
+]
+`;
+
+exports[`advertises the full tool list over openai-chat for google/gemini-3-flash 1`] = `
+[
+  {
+    "function": {
+      "description": "Read the authoritative current position in a different representation.",
+      "name": "board",
+      "parameters": {
+        "properties": {
+          "representation": {
+            "enum": [
+              "fen",
+              "ascii",
+              "pieces",
+            ],
+            "type": "string",
+          },
+        },
+        "required": [
+          "representation",
+        ],
+        "type": "object",
+      },
+    },
+    "type": "function",
+  },
+  {
+    "function": {
+      "description": "List legal UCI moves for the current board, optionally for one square.",
+      "name": "legal_moves",
+      "parameters": {
+        "properties": {
+          "square": {
+            "nullable": true,
+            "pattern": "^[a-h][1-8]$",
+            "type": "string",
+          },
+        },
+        "required": [
+          "square",
+        ],
+        "type": "object",
+      },
+    },
+    "type": "function",
+  },
+  {
+    "function": {
+      "description": "Ask Stockfish to evaluate the authoritative CURRENT position. Scores use White's perspective: positive cp favors White; negative favors Black. Search has a fixed node allowance and limited calls per turn.",
+      "name": "engine_eval",
+    },
+    "type": "function",
+  },
+]
+`;
+
+exports[`advertises the full tool list over openai-chat for openai/gpt-4o 1`] = `
+[
+  {
+    "function": {
+      "description": "Read the authoritative current position in a different representation.",
+      "name": "board",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "representation": {
+            "enum": [
+              "fen",
+              "ascii",
+              "pieces",
+            ],
+            "type": "string",
+          },
+        },
+        "required": [
+          "representation",
+        ],
+        "type": "object",
+      },
+      "strict": true,
+    },
+    "type": "function",
+  },
+  {
+    "function": {
+      "description": "List legal UCI moves for the current board, optionally for one square.",
+      "name": "legal_moves",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "square": {
+            "pattern": "^[a-h][1-8]$",
+            "type": [
+              "string",
+              "null",
+            ],
+          },
+        },
+        "required": [
+          "square",
+        ],
+        "type": "object",
+      },
+      "strict": true,
+    },
+    "type": "function",
+  },
+  {
+    "function": {
+      "description": "Ask Stockfish to evaluate the authoritative CURRENT position. Scores use White's perspective: positive cp favors White; negative favors Black. Search has a fixed node allowance and limited calls per turn.",
+      "name": "engine_eval",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object",
+      },
+      "strict": true,
+    },
+    "type": "function",
+  },
+]
+`;
+
+exports[`advertises the full tool list over openai-responses for google/gemini-3-flash 1`] = `
+[
+  {
+    "description": "Read the authoritative current position in a different representation.",
+    "name": "board",
+    "parameters": {
+      "properties": {
+        "representation": {
+          "enum": [
+            "fen",
+            "ascii",
+            "pieces",
+          ],
+          "type": "string",
+        },
+      },
+      "required": [
+        "representation",
+      ],
+      "type": "object",
+    },
+    "strict": false,
+    "type": "function",
+  },
+  {
+    "description": "List legal UCI moves for the current board, optionally for one square.",
+    "name": "legal_moves",
+    "parameters": {
+      "properties": {
+        "square": {
+          "nullable": true,
+          "pattern": "^[a-h][1-8]$",
+          "type": "string",
+        },
+      },
+      "required": [
+        "square",
+      ],
+      "type": "object",
+    },
+    "strict": false,
+    "type": "function",
+  },
+  {
+    "description": "Ask Stockfish to evaluate the authoritative CURRENT position. Scores use White's perspective: positive cp favors White; negative favors Black. Search has a fixed node allowance and limited calls per turn.",
+    "name": "engine_eval",
+    "strict": false,
+    "type": "function",
+  },
+]
+`;
+
+exports[`advertises the full tool list over openai-responses for openai/gpt-4o 1`] = `
+[
+  {
+    "description": "Read the authoritative current position in a different representation.",
+    "name": "board",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "representation": {
+          "enum": [
+            "fen",
+            "ascii",
+            "pieces",
+          ],
+          "type": "string",
+        },
+      },
+      "required": [
+        "representation",
+      ],
+      "type": "object",
+    },
+    "strict": true,
+    "type": "function",
+  },
+  {
+    "description": "List legal UCI moves for the current board, optionally for one square.",
+    "name": "legal_moves",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "square": {
+          "pattern": "^[a-h][1-8]$",
+          "type": [
+            "string",
+            "null",
+          ],
+        },
+      },
+      "required": [
+        "square",
+      ],
+      "type": "object",
+    },
+    "strict": true,
+    "type": "function",
+  },
+  {
+    "description": "Ask Stockfish to evaluate the authoritative CURRENT position. Scores use White's perspective: positive cp favors White; negative favors Black. Search has a fixed node allowance and limited calls per turn.",
+    "name": "engine_eval",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {},
+      "required": [],
+      "type": "object",
+    },
+    "strict": true,
+    "type": "function",
+  },
+]
+`;
+
+exports[`advertises the full tool list over openrouter for ~google/gemini-3-flash 1`] = `
+[
+  {
+    "function": {
+      "description": "Read the authoritative current position in a different representation.",
+      "name": "board",
+      "parameters": {
+        "properties": {
+          "representation": {
+            "enum": [
+              "fen",
+              "ascii",
+              "pieces",
+            ],
+            "type": "string",
+          },
+        },
+        "required": [
+          "representation",
+        ],
+        "type": "object",
+      },
+    },
+    "type": "function",
+  },
+  {
+    "function": {
+      "description": "List legal UCI moves for the current board, optionally for one square.",
+      "name": "legal_moves",
+      "parameters": {
+        "properties": {
+          "square": {
+            "pattern": "^[a-h][1-8]$",
+            "type": "string",
+          },
+        },
+        "required": [],
+        "type": "object",
+      },
+    },
+    "type": "function",
+  },
+  {
+    "function": {
+      "description": "Ask Stockfish to evaluate the authoritative CURRENT position. Scores use White's perspective: positive cp favors White; negative favors Black. Search has a fixed node allowance and limited calls per turn.",
+      "name": "engine_eval",
+    },
+    "type": "function",
+  },
+]
+`;
+
+exports[`advertises the full tool list over openrouter for openai/gpt-4o 1`] = `
+[
+  {
+    "function": {
+      "description": "Read the authoritative current position in a different representation.",
+      "name": "board",
+      "parameters": {
+        "properties": {
+          "representation": {
+            "enum": [
+              "fen",
+              "ascii",
+              "pieces",
+            ],
+            "type": "string",
+          },
+        },
+        "required": [
+          "representation",
+        ],
+        "type": "object",
+      },
+      "strict": false,
+    },
+    "type": "function",
+  },
+  {
+    "function": {
+      "description": "List legal UCI moves for the current board, optionally for one square.",
+      "name": "legal_moves",
+      "parameters": {
+        "properties": {
+          "square": {
+            "pattern": "^[a-h][1-8]$",
+            "type": "string",
+          },
+        },
+        "required": [],
+        "type": "object",
+      },
+      "strict": false,
+    },
+    "type": "function",
+  },
+  {
+    "function": {
+      "description": "Ask Stockfish to evaluate the authoritative CURRENT position. Scores use White's perspective: positive cp favors White; negative favors Black. Search has a fixed node allowance and limited calls per turn.",
+      "name": "engine_eval",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object",
+      },
+      "strict": false,
+    },
+    "type": "function",
+  },
+]
+`;

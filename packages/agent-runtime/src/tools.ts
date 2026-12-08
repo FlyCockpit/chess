@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 import { storedResultId } from "./stored-id";
+import { assertPortableToolSchema } from "./tool-schemas";
 import type { AgentTool, ResultStore } from "./types";
 import { wrapUntrustedContent } from "./untrusted";
 
@@ -36,14 +37,17 @@ export interface DefineToolOptions<TSchema extends z.ZodType> {
 
 export const defineTool = <TSchema extends z.ZodType>(
   options: DefineToolOptions<TSchema>,
-): AgentTool<TSchema> => ({
-  name: options.name,
-  description: options.description,
-  inputSchema: options.inputSchema,
-  execute: options.execute,
-  maxResultChars: options.maxResultChars ?? DEFAULT_MAX_RESULT_CHARS,
-  untrusted: options.untrusted,
-});
+): AgentTool<TSchema> => {
+  assertPortableToolSchema(options.name, options.inputSchema);
+  return {
+    name: options.name,
+    description: options.description,
+    inputSchema: options.inputSchema,
+    execute: options.execute,
+    maxResultChars: options.maxResultChars ?? DEFAULT_MAX_RESULT_CHARS,
+    untrusted: options.untrusted,
+  };
+};
 
 const stringify = (value: unknown): string => {
   const serialized = typeof value === "string" ? value : JSON.stringify(value);
@@ -195,7 +199,7 @@ export const serializeToolResultWithStore = async (
 
 const retrieveToolResultSchema = z.object({
   id: z.string().min(1),
-  offset: z.number().int().min(0).optional(),
+  offset: z.number().int().min(0).max(1_000_000_000).optional(),
   limit: z.number().int().min(1).max(RETRIEVE_WINDOW_CHARS).optional(),
 });
 

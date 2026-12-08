@@ -34,6 +34,7 @@
         "src/**/*.json",
         "src/**/*.test.ts",
         "src/**/*.test.tsx",
+        "src/**/*.snap",
         "prisma/schema/**/*.prisma",
         "prisma/migrations/**",
         "prisma/fixtures/**",

@@ -17,6 +17,7 @@
   },
   "scripts": {
     "test": "vitest run --config ../../vitest.config.ts --passWithNoTests",
+    "test:live": "vitest run --config vitest.live.config.ts",
     "check-types": "tsc --noEmit"
   },
   "dependencies": {
