@@ -87,10 +87,12 @@ vi.mock("@/components/confirm-delete-dialog", () => ({
 
 import { Route } from "./security";
 
-async function render() {
+// Load the split route before any test timeout starts.
+await Route.options.component?.preload?.();
+
+function render() {
   const Component = Route.options.component;
   if (!Component) throw new Error("Missing security component");
-  await Component.preload?.();
   return renderToStaticMarkup(createElement(Component));
 }
 
@@ -109,8 +111,8 @@ beforeEach(() => {
 });
 
 describe("account deletion settings", () => {
-  it("guides a recent genuine sign-in through typed confirmation and explains retention", async () => {
-    const html = await render();
+  it("guides a recent genuine sign-in through typed confirmation and explains retention", () => {
+    const html = render();
     expect(html).toContain("deleteAccountAction");
     expect(html).toContain("deleteAccountPlan");
     expect(html).toContain("deleteAccountProviderKey");
@@ -121,57 +123,57 @@ describe("account deletion settings", () => {
     expect(fixture.mutate).toHaveBeenCalledWith({ confirmation: "DELETE" });
   });
 
-  it("never treats fresh session creation as fresh primary authentication", async () => {
+  it("never treats fresh session creation as fresh primary authentication", () => {
     fixture.state.session.session.authenticatedAt = new Date(Date.now() - 300_001);
-    const html = await render();
+    const html = render();
     expect(html).toContain("deleteAccountReauth");
     expect(html).toContain("deleteAccountSignInAgain");
     expect(html).not.toContain("deleteAccountAction");
     expect(fixture.dialog?.disabled).toBe(true);
   });
 
-  it("refuses stale proof at the final confirm even when the dialog was already open", async () => {
-    await render();
+  it("refuses stale proof at the final confirm even when the dialog was already open", () => {
+    render();
     fixture.state.session.session.authenticatedAt = new Date(Date.now() - 300_001);
     fixture.dialog?.onConfirm("DELETE");
     expect(fixture.mutate).not.toHaveBeenCalled();
   });
 
-  it("requires administrators to transfer authority before offering deletion", async () => {
+  it("requires administrators to transfer authority before offering deletion", () => {
     fixture.role = "admin";
     fixture.state.session.user.role = "admin";
-    const html = await render();
+    const html = render();
     expect(html).toContain("deleteAccountAdmin");
     expect(html).not.toContain("deleteAccountAction");
     expect(fixture.dialog?.disabled).toBe(true);
   });
 
-  it("keeps a bounded control skeleton while genuine session proof is loading", async () => {
+  it("keeps a bounded control skeleton while genuine session proof is loading", () => {
     fixture.state.status = "pending";
-    const html = await render();
+    const html = render();
     expect(html).toContain("h-11 w-48");
     expect(html).not.toContain("deleteAccountAction");
     expect(fixture.dialog?.disabled).toBe(true);
   });
 
-  it("offers a session retry after a proof check fails without inventing proof", async () => {
+  it("offers a session retry after a proof check fails without inventing proof", () => {
     fixture.state.status = "error";
-    const html = await render();
+    const html = render();
     expect(html).toContain("deleteAccountSessionCheck");
     expect(html).toContain("common:actions.tryAgain");
     expect(html).not.toContain("deleteAccountAction");
     expect(fixture.dialog?.disabled).toBe(true);
   });
 
-  it("quarantines the old identity into a fixed pending acknowledgement after acceptance", async () => {
-    await render();
+  it("quarantines the old identity into a fixed pending acknowledgement after acceptance", () => {
+    render();
     fixture.mutation?.onSuccess();
     expect(fixture.announceSessionChange).toHaveBeenCalledOnce();
     expect(fixture.leaveDocument).toHaveBeenCalledWith("/en-US/login?accountDeletion=pending");
   });
 
-  it("releases the explicit sign-out ownership after a refused request", async () => {
-    await render();
+  it("releases the explicit sign-out ownership after a refused request", () => {
+    render();
     const context = fixture.mutation?.onMutate();
     fixture.mutation?.onError({ data: { reason: "REAUTH_REQUIRED" } }, {}, context);
     expect(fixture.undo).toHaveBeenCalledOnce();
@@ -179,8 +181,8 @@ describe("account deletion settings", () => {
     expect(fixture.leaveDocument).not.toHaveBeenCalled();
   });
 
-  it("keeps the accepted pending acknowledgement when suppression storage fails after fencing", async () => {
-    await render();
+  it("keeps the accepted pending acknowledgement when suppression storage fails after fencing", () => {
+    render();
     const context = fixture.mutation?.onMutate();
     fixture.mutation?.onError({ data: { reason: "CLEANUP_UNAVAILABLE" } }, {}, context);
     expect(fixture.undo).not.toHaveBeenCalled();
@@ -189,8 +191,8 @@ describe("account deletion settings", () => {
     expect(fixture.announceSessionChange).toHaveBeenCalledOnce();
   });
 
-  it("leaves a quarantined document if session revocation wins the race against the response", async () => {
-    await render();
+  it("leaves a quarantined document if session revocation wins the race against the response", () => {
+    render();
     fixture.mutation?.onMutate();
     fixture.identityListener?.();
     expect(fixture.leaveDocument).not.toHaveBeenCalled();
