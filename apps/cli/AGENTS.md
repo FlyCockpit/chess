@@ -49,8 +49,8 @@ and `COCKPIT_CHESS_SERVER=http://localhost:3000` (or `--server`) to point at loc
    go through the root dependency rules (ask before adding one).
 2. **Portable Node APIs only.** The source runs on Node in development and on
    the Bun runtime in the compiled binary. Avoid Node-only internals and
-   native addons; `cli-build.yml` smoke-tests Linux x64/arm64, macOS arm64,
-   and Windows (the Intel macOS build is compiled and signed, not executed).
+   native addons. `cli-build.yml` smoke-tests Linux x64/arm64, macOS x64/arm64,
+   and Windows x64.
 3. **stdout is for results.** Every command that prints data supports `--json`.
    Progress, prompts, and notices go to stderr.
 4. **Exit codes are a contract** (`src/exit.ts`): 0 ok, 1 error, 2 usage,

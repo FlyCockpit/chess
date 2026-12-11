@@ -135,6 +135,12 @@ For plain `docker compose` from a clean checkout (no Dokploy), generate with `--
 
 For an external platform, optionally take a provider snapshot, run `migrate` as a deploy-gated one-shot job, then roll out the same SHA with `MIGRATE_ON_START=false` on app replicas and worker. Abort rollout if the job fails. This is the same app image, not a separate schema image.
 
+## Publishing a versioned release
+
+Run the **Release** workflow once from `main` after merging the CLI version bump. Use the matching `vMAJOR.MINOR.PATCH` tag or prerelease tag, without build metadata. The workflow builds and checks the CLI, scans all four platform images, and attests the staged files and multi-arch image digests. GitHub publishes a verified draft with every CLI asset and `container-digests.txt`, creating the Git tag at the workflow's commit. GHCR version tags point at those exact digests. Commit aliases follow the last release published for that commit. When requested, a stable release moves both GHCR `latest` tags forward.
+
+If staging fails, rerun the failed jobs on the original workflow run. A draft can be reused, and image staging only writes by digest. If promotion fails after the release becomes public, rerun the failed job on the same run. It reads the published digest inventory and finishes any missing registry tags. Wait for the release workflow to succeed before using those tags, or use the exact digests in the release inventory. If GitHub refuses to publish an older draft after the release workflow changed on `main`, have the release owner reconcile that draft before dispatching from current `main`.
+
 ## Confirming a deploy is live
 
 Development Git builds may complete in different orders. For production, disable automatic deployment, select the same immutable release tag for all roles, deploy the server leader first, then the optional worker. Accept the expected commit and readiness from outside the server:

@@ -6,7 +6,7 @@
 #   compile   ubuntu: `bun build --compile` cross-compiles every target
 #   sign      macOS:  ad-hoc signs the darwin binaries (Apple Silicon refuses
 #                     unsigned code) and writes SHA256SUMS over the final bytes
-#   smoke     runs each binary on Linux x64/arm64, macOS arm64, and Windows
+#   smoke     runs each binary on Linux x64/arm64, macOS x64/arm64, and Windows
 #
 # Output: the `cli-binaries` artifact — the five binaries plus SHA256SUMS,
 # named per CLI_PLATFORMS in packages/config/src/cli.ts (the names the app's
@@ -46,6 +46,7 @@ jobs:
           name: chess-npm
           path: apps/cli/dist/npm/flycockpit-chess-*.tgz
           if-no-files-found: error
+          overwrite: true
 
   npm-smoke:
     name: Isolated npm (${{ matrix.os }}, Node ${{ matrix.node }})
@@ -118,6 +119,7 @@ jobs:
           name: cli-unsigned
           path: apps/cli/dist/
           if-no-files-found: error
+          overwrite: true
 
   sign:
     name: Sign macOS binaries and write checksums
@@ -149,6 +151,7 @@ jobs:
           name: cli-binaries
           path: dist/
           if-no-files-found: error
+          overwrite: true
 
   smoke:
     name: Smoke test (${{ matrix.asset }})
@@ -162,6 +165,7 @@ jobs:
           # arm64 runner image explicitly (Ubuntu 24.04).
           - { os: ubuntu-24.04-arm, asset: cockpit-chess-linux-arm64 }
           - { os: macos-latest, asset: cockpit-chess-darwin-arm64 }
+          - { os: macos-15-intel, asset: cockpit-chess-darwin-x64 }
           - { os: windows-latest, asset: cockpit-chess-windows-x64.exe }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10

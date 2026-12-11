@@ -14,9 +14,9 @@
 # packages/config/src/cli.ts (CLI_PLATFORMS); the app's /api/cli/download
 # endpoint serves this Release's assets — see packages/api/src/routers/cli.ts
 #
-# - Building on the deploy box (Dokploy Git builds)? You may not need the GHCR
-#   images; the publish-containers job is safe to delete. VPS/Dokploy
-#   deployments can pull the published images instead of building on the box.
+# A release is public only after its verified draft is published. That is the
+# commit point; if GHCR promotion then fails, re-run the failed job to finish
+# tagging the digests already recorded on the published release.
 name: Release
 
 on:
@@ -27,17 +27,16 @@ on:
         required: true
         type: string
       publish_latest:
-        description: Also move the GHCR latest tag to these container images.
+        description: Also move GHCR latest forward for this stable release.
         required: true
         default: true
         type: boolean
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 concurrency:
-  group: release-${{ inputs.version }}
+  group: release
   cancel-in-progress: false
 
 jobs:
@@ -72,8 +71,12 @@ jobs:
           fi
 
           tag="$VERSION"
-          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::Release version must be a SemVer tag like v1.0.0."
+          core='(0|[1-9][0-9]*)'
+          identifier='(0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)'
+          semver="^v$core\\.$core\\.$core(-$identifier(\\.$identifier)*)?$"
+          if [[ ! "$tag" =~ $semver || ${#tag} -gt 128 ]] ||
+            ! git check-ref-format "refs/tags/$tag"; then
+            echo "::error::Use a SemVer release tag that is also a valid GHCR tag (no +build metadata)."
             exit 1
           fi
 
@@ -132,7 +135,7 @@ jobs:
 
   # Publishes ghcr.io/<owner>/<repo> (app) and ghcr.io/<owner>/<repo>-worker.
   # Each platform builds on a native runner and pushes by digest only; the
-  # publish job below joins the digests into one multi-arch tagged image.
+  # release job below joins the scanned digests into untagged multi-arch indexes.
   # Building arm64 under QEMU on an x86 runner risks exec-format failures or
   # exceeding the 45-minute timeout.
   # Note: VITE_* values are baked into the SPA at image build time — if your
@@ -153,7 +156,11 @@ jobs:
       !cancelled()
       && needs.validate.result == 'success'
       && needs.node-checks.result == 'success'
-      && (needs.build-cli.result == 'success' || needs.build-cli.result == 'skipped')
+      && ((needs.validate.outputs.cli_present == 'true' && needs.build-cli.result == 'success')
+        || (needs.validate.outputs.cli_present == 'false' && needs.build-cli.result == 'skipped'))
+    permissions:
+      contents: read
+      packages: write
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     strategy:
@@ -248,137 +255,144 @@ jobs:
             exit 1
           fi
           mkdir -p "$RUNNER_TEMP/digests"
-          touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
+          printf '%s\n' "$DIGEST" > "$RUNNER_TEMP/digests/digest"
 
       - name: Upload image digest
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: container-digest-${{ matrix.name }}-${{ matrix.arch }}
-          path: ${{ runner.temp }}/digests/*
+          path: ${{ runner.temp }}/digests/digest
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
+          overwrite: true
 
-  publish-containers:
-    name: Publish ${{ matrix.name }} container
-    needs:
-      - validate
-      - build-containers
+  publish-release:
+    name: Stage and publish the release
+    needs: [validate, node-checks, build-cli, build-containers]
     if: >-
       !cancelled()
       && needs.validate.result == 'success'
+      && needs.node-checks.result == 'success'
       && needs.build-containers.result == 'success'
+      && ((needs.validate.outputs.cli_present == 'true' && needs.build-cli.result == 'success')
+        || (needs.validate.outputs.cli_present == 'false' && needs.build-cli.result == 'skipped'))
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: app
-            suffix: ""
-          - name: worker
-            suffix: "-worker"
+    timeout-minutes: 25
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      IMAGE: ${{ needs.validate.outputs.image }}
+      RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+    defaults:
+      run:
+        shell: bash
     steps:
-      - name: Download ${{ matrix.name }} image digests
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          pattern: container-digest-${{ matrix.name }}-*
-          path: ${{ runner.temp }}/digests
-          merge-multiple: true
+          persist-credentials: false
+
+      - name: Check for an existing release
+        id: state
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash .github/scripts/github-release.sh prepare
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Log in to GHCR
-        shell: bash
-        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-
-      - name: Create and push ${{ matrix.name }} multi-arch tags
-        shell: bash
-        working-directory: ${{ runner.temp }}/digests
         env:
-          IMAGE: ${{ needs.validate.outputs.image }}${{ matrix.suffix }}
-          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
-          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
-          PUBLISH_LATEST: ${{ inputs.publish_latest }}
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
 
-          sources=()
-          for digest in *; do
-            sources+=("$IMAGE@sha256:$digest")
-          done
-          if [ "${#sources[@]}" -ne 2 ]; then
-            echo "::error::Expected 2 platform digests for ${{ matrix.name }}, found ${#sources[@]}."
-            exit 1
-          fi
+      - name: Download the four scanned platform digests
+        if: steps.state.outputs.published == 'false'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: container-digest-*
+          path: ${{ runner.temp }}/digests
 
-          tag_args=(
-            --tag "$IMAGE:$RELEASE_TAG"
-            --tag "$IMAGE:$RELEASE_VERSION"
-            --tag "$IMAGE:sha-$GITHUB_SHA"
-          )
-          if [ "$PUBLISH_LATEST" = "true" ]; then
-            tag_args+=(--tag "$IMAGE:latest")
-          fi
+      - name: Stage both OCI indexes by digest only
+        id: indexes
+        if: steps.state.outputs.published == 'false'
+        run: bash .github/scripts/release-images.sh stage
 
-          docker buildx imagetools create "${tag_args[@]}" \
-            --annotation "index:org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
-            --annotation "index:org.opencontainers.image.revision=${GITHUB_SHA}" \
-            --annotation "index:org.opencontainers.image.version=${RELEASE_VERSION}" \
-            "${sources[@]}"
-          docker buildx imagetools inspect "$IMAGE:$RELEASE_TAG"
+      - name: Attest the app index
+        if: steps.state.outputs.published == 'false'
+        uses: ./.github/actions/attest-with-retry
+        with:
+          subject-name: ${{ needs.validate.outputs.image }}
+          subject-digest: ${{ steps.indexes.outputs.app-digest }}
 
-  # ── CLI GitHub Release ─────────────────────────────────────────────────────
-  # Publishes the binaries + SHA256SUMS that `build-cli` produced and
-  # smoke-tested. The app's /api/cli/download endpoint (CLI_RELEASE_REPO)
-  # redirects installs and `cockpit-chess update` to these assets.
-  publish-cli-release:
-    name: Publish CLI GitHub Release
-    needs:
-      - validate
-      - node-checks
-      - publish-containers
-      - build-cli
-    if: >-
-      !cancelled()
-      && needs.validate.result == 'success'
-      && needs.node-checks.result == 'success'
-      && needs.publish-containers.result == 'success'
-      && needs.build-cli.result == 'success'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Attest the worker index
+        if: steps.state.outputs.published == 'false'
+        uses: ./.github/actions/attest-with-retry
+        with:
+          subject-name: ${{ needs.validate.outputs.image }}-worker
+          subject-digest: ${{ steps.indexes.outputs.worker-digest }}
+
+      - name: Download the smoke-tested CLI bundle
+        if: steps.state.outputs.published == 'false' && needs.validate.outputs.cli_present == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: cli-binaries
-          path: dist
-      - name: Create GitHub Release
+          path: cli-dist
+
+      - name: Verify and stage the CLI assets
+        if: steps.state.outputs.published == 'false' && needs.validate.outputs.cli_present == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          names="$(node --experimental-strip-types --input-type=module -e '
+            import { CLI_PLATFORMS } from "./packages/config/src/cli.ts";
+            console.log(Object.values(CLI_PLATFORMS).sort().join("\n"));
+          ')"
+          mapfile -t binaries <<< "$names"
+          cd cli-dist
+          sha256sum -- "${binaries[@]}" | LC_ALL=C sort > "$RUNNER_TEMP/cli-checksums"
+          LC_ALL=C sort SHA256SUMS | diff - "$RUNNER_TEMP/cli-checksums"
+          cp -- "${binaries[@]}" SHA256SUMS "$RUNNER_TEMP/release-assets/"
+
+      - name: Attest the staged release assets
+        if: steps.state.outputs.published == 'false'
+        uses: ./.github/actions/attest-with-retry
+        with:
+          subject-path: ${{ runner.temp }}/release-assets/*
+
+      - name: Stage, verify and publish the GitHub Release
+        if: steps.state.outputs.published == 'false'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ needs.validate.outputs.tag }}
-          RELEASE_COMMIT: ${{ github.sha }}
-        run: |
-          prerelease=""
-          case "$TAG" in *-*) prerelease="--prerelease" ;; esac
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$RELEASE_COMMIT" \
-            --title "$TAG" --generate-notes $prerelease dist/*
+        run: bash .github/scripts/github-release.sh publish
 
-  release-summary:
-    name: Release summary
-    needs:
-      - validate
-      - publish-containers
-      - publish-cli-release
-    if: ${{ always() && needs.publish-containers.result == 'success' && needs.publish-cli-release.result == 'success' }}
-    runs-on: ubuntu-latest
-    steps:
+      - name: Promote the released digests to version tags
+        run: |
+          bash .github/scripts/release-images.sh check
+          bash .github/scripts/release-images.sh publish
+
+      - name: Check whether this release owns the commit aliases
+        id: commit-alias
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash .github/scripts/github-release.sh commit-alias
+
+      - name: Promote both released digests to commit tags
+        if: steps.commit-alias.outputs.move == 'true'
+        run: bash .github/scripts/release-images.sh commit-alias
+
+      - name: Promote both released digests to latest
+        if: inputs.publish_latest
+        run: bash .github/scripts/release-images.sh latest
+
       - name: Write summary
         run: |
           {
-            echo "## Release ${{ needs.validate.outputs.tag }}"
+            echo "## Release $RELEASE_TAG"
             echo
-            echo "- App container: \`${{ needs.validate.outputs.image }}:${{ needs.validate.outputs.tag }}\`"
-            echo "- Worker container: \`${{ needs.validate.outputs.image }}-worker:${{ needs.validate.outputs.tag }}\`"
-            echo "- CLI artifacts: GitHub Release \`${{ needs.validate.outputs.tag }}\`"
+            echo "- GitHub: \`https://github.com/$GITHUB_REPOSITORY/releases/tag/$RELEASE_TAG\`"
+            echo "- App container: \`$IMAGE:$RELEASE_TAG\`"
+            echo "- Worker container: \`$IMAGE-worker:$RELEASE_TAG\`"
           } >> "$GITHUB_STEP_SUMMARY"
