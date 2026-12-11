@@ -7,7 +7,6 @@ import {
   CardHeader,
   CardTitle,
 } from "@cockpit-chess/ui/components/card";
-import { CopyField } from "@cockpit-chess/ui/components/copy-field";
 import {
   Dialog,
   DialogContent,
@@ -43,6 +42,7 @@ import { EmptyState } from "@/components/empty-state";
 import { LoadMore } from "@/components/load-more";
 import { PageHeader, PageShell } from "@/components/page-shell";
 import { QueryBoundary } from "@/components/query-boundary";
+import { SecretReveal } from "@/components/secret-reveal";
 import { SegmentedControl } from "@/components/segmented-control";
 import { SkeletonList } from "@/components/skeleton-list";
 import { announceArchivedWithUndo } from "@/hooks/archive-undo";
@@ -712,7 +712,7 @@ function RevealInviteDialog({
   reveal: InviteReveal | null;
   onClose: () => void;
 }) {
-  const { t, i18n } = useTranslation(["admin", "common", "errors"]);
+  const { t, i18n } = useTranslation(["admin", "common"]);
   const expires = reveal
     ? new Date(reveal.expiresAt).toLocaleString(i18n.language, {
         dateStyle: "medium",
@@ -732,12 +732,15 @@ function RevealInviteDialog({
 
         <div className="min-w-0 space-y-1.5">
           <Label>{t("admin:users.setPasswordLinkLabel")}</Label>
-          <CopyField
-            value={reveal?.setPasswordUrl ?? ""}
-            copyLabel={t("admin:users.copySetPasswordLinkAriaLabel")}
-            onCopied={() => toast.success(t("admin:users.linkCopied"))}
-            onCopyError={() => toast.error(t("errors:couldNotCopy"))}
-          />
+          {reveal ? (
+            <SecretReveal
+              key={reveal.setPasswordUrl}
+              value={reveal.setPasswordUrl}
+              label={t("admin:users.setPasswordLinkLabel")}
+              copyLabel={t("admin:users.copySetPasswordLinkAriaLabel")}
+              onCopied={() => toast.success(t("admin:users.linkCopied"))}
+            />
+          ) : null}
           <p className="text-xs text-muted-foreground">
             {t("admin:users.setPasswordLinkHint", { date: expires })}
           </p>

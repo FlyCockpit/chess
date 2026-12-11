@@ -1,3 +1,4 @@
+import { CLI_INSTALL_AUTH_SCHEME } from "@cockpit-chess/config/cli";
 import { Button } from "@cockpit-chess/ui/components/button";
 import {
   Card,
@@ -6,7 +7,6 @@ import {
   CardHeader,
   CardTitle,
 } from "@cockpit-chess/ui/components/card";
-import { CopyField } from "@cockpit-chess/ui/components/copy-field";
 import { Label } from "@cockpit-chess/ui/components/label";
 import { toast } from "@cockpit-chess/ui/components/sileo";
 import { Skeleton } from "@cockpit-chess/ui/components/skeleton";
@@ -22,6 +22,7 @@ import { RunnersCard } from "@/components/cli/runners-card";
 import { EmptyState } from "@/components/empty-state";
 import { InlineRetry } from "@/components/inline-retry";
 import { QueryBoundary } from "@/components/query-boundary";
+import { SecretReveal } from "@/components/secret-reveal";
 import { SkeletonList } from "@/components/skeleton-list";
 import { orpc } from "@/utils/orpc";
 
@@ -34,6 +35,9 @@ export const Route = createFileRoute("/$lang/_app/_auth/settings/cli")({
   staticData: { pendingShape: "list" },
   component: CliSettings,
 });
+
+// Match the Unix and PowerShell Authorization headers from cliAccess.installCommand.
+const installCredential = new RegExp(`Authorization(?:: | = ")${CLI_INSTALL_AUTH_SCHEME} ([^"]+)"`);
 
 function CliSettings() {
   return (
@@ -92,22 +96,23 @@ function InstallCard() {
           </div>
         ) : data?.available ? (
           <>
-            <div className="min-w-0 space-y-1.5">
-              <Label>{t("settings:cli.install.unixLabel")}</Label>
-              <CopyField
-                value={data.unix}
-                copyLabel={t("settings:cli.install.copyAriaLabel")}
-                onCopied={() => toast.success(t("settings:cli.install.copied"))}
-              />
-            </div>
-            <div className="min-w-0 space-y-1.5">
-              <Label>{t("settings:cli.install.windowsLabel")}</Label>
-              <CopyField
-                value={data.windows}
-                copyLabel={t("settings:cli.install.copyAriaLabel")}
-                onCopied={() => toast.success(t("settings:cli.install.copied"))}
-              />
-            </div>
+            {(["unix", "windows"] as const).map((platform) => {
+              const command = data[platform];
+              const label = t(`settings:cli.install.${platform}Label`);
+              return (
+                <div key={platform} className="min-w-0 space-y-1.5">
+                  <Label>{label}</Label>
+                  <SecretReveal
+                    key={command}
+                    value={command}
+                    secretPart={installCredential.exec(command)?.[1]}
+                    label={label}
+                    copyLabel={t("settings:cli.install.copyAriaLabel")}
+                    onCopied={() => toast.success(t("settings:cli.install.copied"))}
+                  />
+                </div>
+              );
+            })}
             <p className="text-xs text-muted-foreground">
               {t("settings:cli.install.expiresAt", {
                 time: new Date(data.expiresAt).toLocaleTimeString(i18n.language, {

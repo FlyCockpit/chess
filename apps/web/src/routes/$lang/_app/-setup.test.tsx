@@ -40,7 +40,7 @@ const fixture = vi.hoisted(() => ({
   formApis: new Set<FormApi>(),
   buttons: new Map<string, { onClick?: () => unknown; disabled?: boolean }>(),
   otpOnChange: undefined as ((value: string) => void) | undefined,
-  totpRendered: null as { totpURI: string; backupCodes: string[] } | null,
+  totpQrUri: null as string | null,
 }));
 
 vi.mock("@tanstack/react-router", async (importOriginal) => ({
@@ -92,8 +92,9 @@ vi.mock("@cockpit-chess/ui/components/button", async (importOriginal) => {
   return {
     ...actual,
     Button: (props: ComponentProps<typeof actual.Button>) => {
-      if (typeof props.children === "string") {
-        fixture.buttons.set(props.children, {
+      const label = props["aria-label"] ?? props.children;
+      if (typeof label === "string") {
+        fixture.buttons.set(label, {
           onClick: props.onClick as (() => unknown) | undefined,
           disabled: props.disabled,
         });
@@ -155,10 +156,10 @@ vi.mock("@cockpit-chess/ui/components/sileo", () => ({
   toast: { error: fixture.toastError, success: fixture.toastSuccess },
 }));
 
-vi.mock("@/components/two-factor-setup-details", () => ({
-  TwoFactorSetupDetails: ({ totpURI, backupCodes }: { totpURI: string; backupCodes: string[] }) => {
-    fixture.totpRendered = { totpURI, backupCodes };
-    return <div data-testid="totp-details" data-uri={totpURI} data-codes={backupCodes.join(",")} />;
+vi.mock("@/components/lazy-qr-code", () => ({
+  LazyQRCode: ({ value }: { value: string }) => {
+    fixture.totpQrUri = value;
+    return <svg />;
   },
 }));
 
@@ -234,6 +235,9 @@ class FakeNode {
     this.childNodes.splice(this.childNodes.indexOf(child), 1);
     child.parentNode = null;
     return child;
+  }
+  remove() {
+    this.parentNode?.removeChild(this);
   }
   contains(other: FakeNode | null): boolean {
     for (let node = other; node; node = node.parentNode) if (node === this) return true;
@@ -328,6 +332,9 @@ class FakeDocument extends FakeNode {
   createComment(text: string) {
     return new FakeText(this, text, 8);
   }
+  execCommand() {
+    return false;
+  }
   querySelector() {
     return null;
   }
@@ -349,7 +356,7 @@ beforeEach(() => {
   fixture.formApis.clear();
   fixture.buttons.clear();
   fixture.otpOnChange = undefined;
-  fixture.totpRendered = null;
+  fixture.totpQrUri = null;
   locationAssign = vi.fn();
 
   const doc = new FakeDocument();
@@ -584,11 +591,44 @@ describe("/$lang/setup", () => {
       password: "a-very-long-password-1234",
       method: "totp",
     });
-    expect(fixture.totpRendered).toEqual({
-      totpURI:
-        "otpauth://totp/Cockpit%20Chess:admin%40example.test?secret=JBSWY3DPEHPK3PXP&issuer=Cockpit%20Chess&image=https%3A%2F%2Fchess.example.test%2Fpwa-512x512.png",
-      backupCodes: ["CODE-1", "CODE-2"],
-    });
+    expect(fixture.totpQrUri).toBe(
+      "otpauth://totp/Cockpit%20Chess:admin%40example.test?secret=JBSWY3DPEHPK3PXP&issuer=Cockpit%20Chess&image=https%3A%2F%2Fchess.example.test%2Fpwa-512x512.png",
+    );
+    expect(container.textContent).not.toContain("JBSWY3DPEHPK3PXP");
+    expect(container.textContent).not.toContain("CODE-1");
+    const click = async (label: string) => {
+      const handler = fixture.buttons.get(label)?.onClick;
+      if (!handler) throw new Error(`missing button: ${label}`);
+      await act(async () => {
+        await handler();
+      });
+    };
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    writeText.mockRejectedValueOnce(new Error("Clipboard unavailable"));
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    await click(enAuth.twoFactor.copyBackupCodesAriaLabel);
+    expect(fixture.toastError).toHaveBeenCalledWith(enCommon.secret.copyFailed);
+    await click(enAuth.twoFactor.copyBackupCodesAriaLabel);
+    await click(enAuth.twoFactor.copySecretAriaLabel);
+    expect(writeText.mock.calls).toEqual([
+      ["CODE-1\nCODE-2"],
+      ["CODE-1\nCODE-2"],
+      ["JBSWY3DPEHPK3PXP"],
+    ]);
+    expect(container.textContent).not.toContain("JBSWY3DPEHPK3PXP");
+    expect(container.textContent).not.toContain("CODE-1");
+
+    const seedLabel = enAuth.twoFactor.setupKeyLabel;
+    const codesLabel = enAuth.twoFactor.backupCodesLabel;
+    await click(enCommon.secret.show.replace("{{label}}", seedLabel));
+    expect(container.textContent).toContain("JBSWY3DPEHPK3PXP");
+    expect(container.textContent).not.toContain("CODE-1");
+    await click(enCommon.secret.show.replace("{{label}}", codesLabel));
+    await click(enCommon.secret.hide.replace("{{label}}", seedLabel));
+    expect(container.textContent).not.toContain("JBSWY3DPEHPK3PXP");
+    expect(container.textContent).toContain("CODE-1\nCODE-2");
+    await click(enCommon.secret.hide.replace("{{label}}", codesLabel));
+    expect(container.textContent).not.toContain("CODE-1");
 
     // Verify 6-digit code.
     if (!fixture.otpOnChange) throw new Error("missing TOTP verification input");

@@ -27,3 +27,7 @@ First public release.
 - Localized deletion notices for opted-in verified admins, retried every 15 minutes for up to 14 days.
 - `__Host-`-prefixed Better-Auth session and auth cookies over HTTPS/production (`Secure`, `HttpOnly`, `Path=/`, no `Domain`; upgrading an existing deployment signs browser sessions out once, while CLI device sessions and API keys remain valid).
 - Two-factor `otpauth://` URIs derive their issuer and label from the configured display name (`VITE_APP_NAME`, defaulting to `Cockpit Chess`, never a slug or containing `:`) and include the URL-encoded `image` parameter pointing at `<origin>/pwa-512x512.png`; existing authenticator enrolments keep working unchanged.
+
+### Changed
+
+- New CLI API keys, installer tokens, fallback set-password links, and authenticator setup keys and backup codes are hidden by default, with controls to reveal or copy them.

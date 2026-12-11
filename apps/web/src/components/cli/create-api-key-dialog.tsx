@@ -1,5 +1,4 @@
 import { Button } from "@cockpit-chess/ui/components/button";
-import { CopyField } from "@cockpit-chess/ui/components/copy-field";
 import {
   Dialog,
   DialogContent,
@@ -18,6 +17,7 @@ import { useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { z } from "zod";
 
+import { SecretReveal } from "@/components/secret-reveal";
 import { SegmentedControl } from "@/components/segmented-control";
 import { useEntityMutation } from "@/hooks/use-entity-mutation";
 import { orpc } from "@/utils/orpc";
@@ -35,7 +35,7 @@ const createApiKeySchema = z.object({
 
 /**
  * Create → Dialog (packages/ui/src/components/dialog.tsx). On success the dialog swaps the form
- * for the plaintext key, which the server returns exactly once; closing the
+ * for the masked key, which the server returns exactly once; closing the
  * dialog drops it from memory for good.
  */
 export function CreateApiKeyDialog() {
@@ -95,8 +95,9 @@ export function CreateApiKeyDialog() {
               </DialogDescription>
             </DialogHeader>
             <div className="min-w-0 space-y-3">
-              <CopyField
+              <SecretReveal
                 value={createdKey}
+                label={t("settings:cli.apiKeys.title")}
                 copyLabel={t("settings:cli.apiKeys.create.copyAriaLabel")}
                 onCopied={() => toast.success(t("settings:cli.apiKeys.create.copied"))}
               />

@@ -26,6 +26,11 @@
     "loadingMore": "Loading…",
     "undo": "Undo"
   },
+  "secret": {
+    "show": "Show secret ({{label}})",
+    "hide": "Hide secret ({{label}})",
+    "copyFailed": "Couldn't copy. Show the value, then select and copy it manually."
+  },
   "fileDrop": {
     "ignored": "That file can't be dropped here."
   },

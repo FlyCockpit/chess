@@ -26,6 +26,11 @@
     "loadingMore": "Cargando…",
     "undo": "Deshacer"
   },
+  "secret": {
+    "show": "Mostrar secreto ({{label}})",
+    "hide": "Ocultar secreto ({{label}})",
+    "copyFailed": "No se pudo copiar. Muestra el valor y luego selecciónalo y cópialo manualmente."
+  },
   "fileDrop": {
     "ignored": "Ese archivo no se puede soltar aquí."
   },

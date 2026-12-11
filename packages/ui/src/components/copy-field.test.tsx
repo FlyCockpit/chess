@@ -46,6 +46,12 @@ describe("CopyField", () => {
     expect(html).toMatch(/<button[^>]*min-h-\[44px\][^>]*min-w-\[44px\]/);
     expect(html).toContain('aria-label="Copy"');
   });
+
+  it("renders the specified display text without exposing the clipboard value", () => {
+    const masked = renderToStaticMarkup(<CopyField value="fixture-key" displayValue="••••" />);
+    expect(masked).toContain("••••");
+    expect(masked).not.toContain("fixture-key");
+  });
 });
 
 describe("CodeSnippet", () => {
@@ -78,5 +84,13 @@ describe("CodeSnippet", () => {
       "code-snippet-pre",
     );
     expect(wrapped.classes).toContain("whitespace-pre-wrap");
+  });
+
+  it("renders the specified display code without exposing the clipboard code", () => {
+    const masked = renderToStaticMarkup(
+      <CodeSnippet code={"fixture-code-1\nfixture-code-2"} displayCode={"••••\n••••"} />,
+    );
+    expect(masked).toContain("••••\n••••");
+    expect(masked).not.toContain("fixture-code");
   });
 });
