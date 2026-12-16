@@ -1590,6 +1590,16 @@ hits="$(
 )"
 report "Hand-rolled htmlFor={field.name} on a form field — use TextField/TextareaField/SelectField from @cockpit-chess/ui (they own the id/label/aria/error wiring)." "$hits"
 
+# One vitest install. A peer-dependency split (e.g. two @opentelemetry/api
+# versions) gives the root and the workspaces different vitest copies, and the
+# root setup file scripts/test-io-guard.ts then imports a vitest that is not
+# the running one ("Vitest failed to find the current suite"). Unify the peer
+# with an override in pnpm-workspace.yaml instead of accepting a second copy.
+require_file "pnpm-lock.yaml"
+hits="$(run_grep -nE '^  vitest@[^:]*\(' pnpm-lock.yaml)"
+if [[ "$(printf '%s' "$hits" | grep -c .)" -le 1 ]]; then hits=""; fi
+report "pnpm-lock.yaml resolves vitest into multiple peer-dependency copies; unify the differing peer in pnpm-workspace.yaml overrides." "$hits"
+
 # AGENTS.md rules that grep cannot express — enforced by the TS scanner in
 # scripts/check-agent-rules.ts (fail-closed on unparsable input):
 #   1. "Never `export` a component function from a route file" (code splitting).
