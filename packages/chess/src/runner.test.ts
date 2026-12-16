@@ -1360,6 +1360,10 @@ describe("settlement, persistence, replay reuse and archive limits", () => {
     expect(archiveByteLength(match)).toBeLessThanOrEqual(MAX_ARCHIVE_BYTES);
     expect(validateArchive(match)).toEqual(match);
   });
+  // A stress test by design: it pads a ~2 MB archive, plays a full match to the event
+  // limit and re-serializes the archive on every onUpdate snapshot (~350 ms solo). CI
+  // has seen it cross the 5 s default under parallel load, so it carries its own budget
+  // while the default keeps guarding the fast tests.
   it("plays a long game to the archive limit, and every snapshot stays importable", async () => {
     let seed = 11;
     const randomSource = () => {
@@ -1399,7 +1403,7 @@ describe("settlement, persistence, replay reuse and archive limits", () => {
     const file = serializeArchive(match);
     expect(utf8ByteLength(file)).toBeLessThanOrEqual(MAX_ARCHIVE_BYTES);
     expect(validateArchive(JSON.parse(file))).toEqual(match);
-  });
+  }, 30_000);
   it("ends a human game at the limit through the helper the CLI move handler calls", () => {
     const human = { name: "Human", model: "human", protocol: "human" as const };
     const match = createMatch({ white: human, black: random, rules: {} });
