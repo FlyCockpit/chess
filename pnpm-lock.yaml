@@ -180,8 +180,8 @@ catalogs:
       specifier: ^5.3.1
       version: 5.3.1
     '@openrouter/sdk':
-      specifier: 0.13.20
-      version: 0.13.20
+      specifier: 1.5.207
+      version: 1.5.207
     '@orpc/client':
       specifier: ^1.17.3
       version: 1.17.3
@@ -801,7 +801,7 @@ importers:
     dependencies:
       '@openrouter/sdk':
         specifier: 'catalog:'
-        version: 0.13.20
+        version: 1.5.207
       '@tanstack/ai':
         specifier: 'catalog:'
         version: 1.2.0(@opentelemetry/api@1.10.0)(zod@4.6.7)
@@ -2755,6 +2755,9 @@ packages:
 
   '@openrouter/sdk@0.13.20':
     resolution: {integrity: sha512-fx4o19FHgadEldfrSOgSbXAi32hCE3O708q1nxcoxYrW6fP6/WggX3o5PmnlnObzmxrqLMkZpqg188K+Twguhg==}
+
+  '@openrouter/sdk@1.5.207':
+    resolution: {integrity: sha512-H2YdDsQBfHE0p2go+8iO6PUWqelr17RZlCRS+J7aTHYTYK90WzLhBZhYhV4kaaZ5PKoUZMfWO7FYxmQg6mC/1A==}
 
   '@opentelemetry/api-logs@0.220.0':
     resolution: {integrity: sha512-CmVa4ImJ+ynfrPMNaAXHET6Bhb44SwzmfyVJFq9ni2jgXJR/l7C6gfVFddNmHP+ZOkP9cf4f9DBe68qVLTHc9w==}
@@ -10094,6 +10097,10 @@ snapshots:
   '@oozcitak/util@10.0.0': {}
 
   '@openrouter/sdk@0.13.20':
+    dependencies:
+      zod: 4.6.7
+
+  '@openrouter/sdk@1.5.207':
     dependencies:
       zod: 4.6.7
 
