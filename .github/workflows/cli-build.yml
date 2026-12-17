@@ -55,7 +55,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        node: [24.13.1, 26.13.1]
+        node: [24.13.1, 26.15.1]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:

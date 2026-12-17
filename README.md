@@ -9,7 +9,7 @@
 <p align="center">
   <a href="LICENSE"><img src="https://shieldcn.dev/badge/license-AGPL--3.0-blue.svg" alt="License: AGPL-3.0"></a>
   <a href="https://github.com/FlyCockpit/chess/releases"><img src="https://shieldcn.dev/github/FlyCockpit/chess/release.svg" alt="GitHub release"></a>
-  <a href="https://nodejs.org"><img src="https://shieldcn.dev/badge/Node.js-26.13.1%2B-339933.svg?logo=nodedotjs" alt="Node.js 26.13.1+"></a>
+  <a href="https://nodejs.org"><img src="https://shieldcn.dev/badge/Node.js-26.15.1%2B-339933.svg?logo=nodedotjs" alt="Node.js 26.15.1+"></a>
   <a href="https://github.com/FlyCockpit"><img src="https://shieldcn.dev/badge/part%20of-FlyCockpit-0ea5e9.svg" alt="Part of FlyCockpit"></a>
 </p>
 
@@ -62,7 +62,7 @@ This starts an isolated app, Postgres, Valkey and mail sink at `http://localhost
 
 ### Prerequisites
 
-- Node.js 26.13.1+ (26.x LTS, pinned in `.nvmrc`; the production Docker images build on `node:26.13.1-slim`, pinned by digest)
+- Node.js 26.15.1+ (26.x LTS, pinned in `.nvmrc`; the production Docker images build on the digest-pinned `node:26.13.1-slim` with the checksum-verified official 26.15.1 binary overlaid)
 - pnpm 12.18.0, pinned with its checksum in `packageManager` (Node 26 no longer bundles Corepack: install it with `npm install -g corepack@0.36.0` and run `corepack enable`, or install pnpm 12.18.0 directly)
 - Docker or Podman — required for local PostgreSQL 18, Valkey 9, and the mailpit mail sink
 - `portless` installed globally (`npm install -g portless`) — `pnpm dev` uses it to expose local apps at stable `https://*.localhost` names without choosing ports

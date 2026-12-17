@@ -636,11 +636,11 @@ function printSummary() {
 
 function checkNodeVersion() {
   const [major = 0, minor = 0, patch = 0] = process.versions.node.split(".").map(Number);
-  // Matches package.json engines (^26.13.1): the 2026-11-10 security release.
-  // The floor also carries the bundled CA store fix for the eMudhra key
-  // compromise (CVE-2026-111943, first in 26.12.1).
+  // Matches package.json engines (^26.15.1): the release that fixes
+  // CVE-2026-143945. The floor also carries the bundled CA store fix for the
+  // eMudhra key compromise (CVE-2026-111943, first in 26.12.1).
   const atLeast = (m: number, p: number) => minor > m || (minor === m && patch >= p);
-  if (major === 26 && atLeast(13, 1)) {
+  if (major === 26 && atLeast(15, 1)) {
     record({
       name: "node",
       status: "ok",
@@ -653,7 +653,7 @@ function checkNodeVersion() {
     name: "node",
     status: "fail",
     detail: process.versions.node,
-    hint: "This repo requires Node ^26.13.1 (26.x LTS). See .nvmrc (`nvm use`).",
+    hint: "This repo requires Node ^26.15.1 (26.x LTS). See .nvmrc (`nvm use`).",
     required: true,
   });
 }

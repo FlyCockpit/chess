@@ -76,7 +76,7 @@ docker build --build-arg BUILD_VERSION="$(git rev-parse HEAD)" -t cockpit-chess-
 docker build --build-arg BUILD_VERSION="$(git rev-parse HEAD)" -t cockpit-chess-worker -f Dockerfile.worker .
 ```
 
-Both images retain Node 26.13.1, checksum-pinned pnpm 12.18.0, PostgreSQL 18 clients and the migration/backup runtime closure. Build from the repository root. No `.env` files belong in image layers.
+Both images retain Node 26.15.1 (the verified official binary overlaid on the digest-pinned `node:26.13.1-slim` base until a 26.15.1 image is published), checksum-pinned pnpm 12.18.0, PostgreSQL 18 clients and the migration/backup runtime closure. Build from the repository root. No `.env` files belong in image layers.
 
 ## Client IP and reverse proxies
 

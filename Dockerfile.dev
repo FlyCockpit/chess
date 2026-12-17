@@ -12,7 +12,43 @@
 # here with world-writable perms so any UID works.
 #
 # NOT a production image. Use the root Dockerfile for that.
+
+# --- Node.js runtime overlay (throwaway) ---
+# CVE-2026-143945 is fixed in Node 26.15.1, but no node:26.15.1 slim image is
+# published yet. This stage downloads the official release tarball for the
+# target architecture, verifies its pinned SHA-256, and unpacks it; the image
+# stage copies the result over the image's Node install. curl/xz-utils stay in this
+# stage only. Keep the version and both checksums identical in Dockerfile,
+# Dockerfile.worker and Dockerfile.dev, and drop the overlay once the matching
+# upstream image is published (pin that image by digest instead).
+FROM node:26.13.1-slim@sha256:e6bedef217677b276c591795e169840edd9096dbf13f29df8ef8d1856b8820bc AS node-dist
+ARG TARGETARCH
+ARG NODE_PATCH_VERSION=26.15.1
+ARG NODE_SHA256_X64=382e7f8a496c242fcfa2063d23d7904cb5b0629a6cb059e26548f047511e41ae
+ARG NODE_SHA256_ARM64=47740c479c839dec174bfffccda8207540211c4d33031759fa168472f2fa6420
+RUN set -eu \
+  && case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
+       amd64) NODE_ARCH=x64; NODE_SHA256="${NODE_SHA256_X64}" ;; \
+       arm64) NODE_ARCH=arm64; NODE_SHA256="${NODE_SHA256_ARM64}" ;; \
+       *) echo "unsupported architecture: ${TARGETARCH:-unknown}" >&2; exit 1 ;; \
+     esac \
+  && apt-get update -y && apt-get install -y --no-install-recommends ca-certificates curl xz-utils \
+  && curl -fsSLo /tmp/node.tar.xz "https://nodejs.org/dist/v${NODE_PATCH_VERSION}/node-v${NODE_PATCH_VERSION}-linux-${NODE_ARCH}.tar.xz" \
+  && echo "${NODE_SHA256}  /tmp/node.tar.xz" | sha256sum -c - \
+  && mkdir -p /opt/node \
+  && tar -xJf /tmp/node.tar.xz -C /opt/node --strip-components=1 --no-same-owner \
+  && rm -f /tmp/node.tar.xz /opt/node/CHANGELOG.md /opt/node/LICENSE /opt/node/README.md \
+  && test "$(/opt/node/bin/node -v)" = "v${NODE_PATCH_VERSION}"
+
 FROM node:26.13.1-slim@sha256:e6bedef217677b276c591795e169840edd9096dbf13f29df8ef8d1856b8820bc
+
+# Replace the base image's Node with the verified 26.15.1 build from
+# `node-dist` (remove the old npm/headers first so no stale files linger).
+ARG NODE_PATCH_VERSION=26.15.1
+ENV NODE_VERSION=${NODE_PATCH_VERSION}
+RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/include/node
+COPY --from=node-dist /opt/node/ /usr/local/
+RUN test "$(node -v)" = "v${NODE_PATCH_VERSION}" && test "${NODE_VERSION}" = "${NODE_PATCH_VERSION}"
 
 RUN apt-get update -y && apt-get install -y --no-install-recommends \
   openssl \
