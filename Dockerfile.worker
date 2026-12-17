@@ -6,7 +6,7 @@
 # stage only. Keep the version and both checksums identical in Dockerfile,
 # Dockerfile.worker and Dockerfile.dev, and drop the overlay once the matching
 # upstream image is published (pin that image by digest instead).
-FROM node:26.13.1-slim@sha256:e6bedef217677b276c591795e169840edd9096dbf13f29df8ef8d1856b8820bc AS node-dist
+FROM node:26.15.0-slim@sha256:d1bc497dd8ceb2b022365a924f667bca16d1cfe64079911ede70f426a8346818 AS node-dist
 ARG TARGETARCH
 ARG NODE_PATCH_VERSION=26.15.1
 ARG NODE_SHA256_X64=382e7f8a496c242fcfa2063d23d7904cb5b0629a6cb059e26548f047511e41ae
@@ -25,7 +25,7 @@ RUN set -eu \
   && rm -f /tmp/node.tar.xz /opt/node/CHANGELOG.md /opt/node/LICENSE /opt/node/README.md \
   && test "$(/opt/node/bin/node -v)" = "v${NODE_PATCH_VERSION}"
 
-FROM node:26.13.1-slim@sha256:e6bedef217677b276c591795e169840edd9096dbf13f29df8ef8d1856b8820bc AS base
+FROM node:26.15.0-slim@sha256:d1bc497dd8ceb2b022365a924f667bca16d1cfe64079911ede70f426a8346818 AS base
 
 # Replace the base image's Node with the verified 26.15.1 build from
 # `node-dist` (remove the old npm/headers first so no stale files linger).
