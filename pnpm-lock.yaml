@@ -264,8 +264,8 @@ catalogs:
       specifier: ^18.0.10
       version: 18.0.10
     hono:
-      specifier: ^4.13.24
-      version: 4.13.24
+      specifier: ^5.0.1
+      version: 5.0.1
     i18next:
       specifier: ^27.2.11
       version: 27.2.11
@@ -528,7 +528,7 @@ importers:
         version: link:../../packages/queue
       '@hono/node-server':
         specifier: ^2.1.11
-        version: 2.1.11(hono@4.13.24)
+        version: 2.1.11(hono@5.0.1)
       '@orpc/openapi':
         specifier: 'catalog:'
         version: 1.17.3(@opentelemetry/api@1.10.0)(crossws@0.4.17(srvx@1.0.8))(ws@8.23.2)
@@ -543,7 +543,7 @@ importers:
         version: 1.7.30(@opentelemetry/api@1.10.0)(@prisma/client@7.10.1(prisma@7.10.1(@types/node@26.6.12)(@types/react-dom@19.3.0(@types/react@19.3.3))(@types/react@19.3.3)(magicast@0.5.5)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2))(typescript@7.0.2))(@tanstack/react-start@1.170.1(esbuild@0.28.2)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(rolldown@1.5.0)(rollup@4.67.4)(vite@8.4.2(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.51.4)(tsx@4.23.15)(yaml@2.9.1)))(mysql2@3.24.4(@types/node@26.6.12))(pg@8.23.1)(prisma@7.10.1(@types/node@26.6.12)(@types/react-dom@19.3.0(@types/react@19.3.3))(@types/react@19.3.3)(magicast@0.5.5)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(solid-js@1.9.20)(vitest@5.1.2(@opentelemetry/api@1.10.0)(@types/node@26.6.12)(vite@8.4.2(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.51.4)(tsx@4.23.15)(yaml@2.9.1)))
       hono:
         specifier: 'catalog:'
-        version: 4.13.24
+        version: 5.0.1
       rate-limiter-flexible:
         specifier: 'catalog:'
         version: 11.7.1
@@ -878,7 +878,7 @@ importers:
     devDependencies:
       hono:
         specifier: 'catalog:'
-        version: 4.13.24
+        version: 5.0.1
       typescript:
         specifier: 'catalog:'
         version: 7.0.2
@@ -6242,9 +6242,9 @@ packages:
   hermes-parser@0.25.1:
     resolution: {integrity: sha512-6pEjquH3rqaI6cYAXYPcz9MS4rY6R4ngRgrgfDshRptUZIc3lw0MCIJIGDj9++mfySOuPTHB4nrSW99BCvOPIA==}
 
-  hono@4.13.24:
-    resolution: {integrity: sha512-p981GJXImXdtToFBi2P9SiopUeDDqGiFYj/J29F0bNw9QiiTS/pyU5MwA2VhJCOdg0BD9rCamVrxVSv23PxPeg==}
-    engines: {node: '>=16.9.0'}
+  hono@5.0.1:
+    resolution: {integrity: sha512-siurwv4W+0FS3eK2HSrvq01HB3HPC4dQCKtjiKVArZfCFgZldKjAqjrSJwjGTFY3oDjOrholT29hcV/VzMiiWw==}
+    engines: {node: '>=22.12.0'}
 
   hookable@6.1.2:
     resolution: {integrity: sha512-+abwxtiEA52GCVIsQqut3S/uKTbUwYIp4Pe/vv+6py5XiXBCqMZHg6pA6Y5qhgLSEys0/cYuPbO0z1QFj5ZCmg==}
@@ -9705,9 +9705,9 @@ snapshots:
 
   '@fontsource-variable/roboto@5.3.1': {}
 
-  '@hono/node-server@2.1.11(hono@4.13.24)':
+  '@hono/node-server@2.1.11(hono@5.0.1)':
     dependencies:
-      hono: 4.13.24
+      hono: 5.0.1
 
   '@humanfs/core@0.19.2':
     dependencies:
@@ -13226,7 +13226,7 @@ snapshots:
     dependencies:
       hermes-estree: 0.25.1
 
-  hono@4.13.24: {}
+  hono@5.0.1: {}
 
   hookable@6.1.2: {}
 
