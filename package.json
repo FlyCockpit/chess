@@ -113,9 +113,9 @@
   "devDependencies": {
     "@babel/parser": "catalog:",
     "@biomejs/biome": "^2.6.10",
-    "@inquirer/prompts": "^8.7.5",
-    "@shadcn/lint": "0.2.5",
     "@cockpit-chess/config": "workspace:*",
+    "@inquirer/prompts": "^8.8.2",
+    "@shadcn/lint": "0.2.5",
     "@types/node": "catalog:",
     "knip": "^6.55.0",
     "lefthook": "^2.3.2",
