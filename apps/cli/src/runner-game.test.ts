@@ -647,7 +647,12 @@ describe("paired runner game loop", () => {
     expect(restored.advance).not.toHaveBeenCalled();
   });
 
-  it("reserves one terminal stop after normal command capacity without growing on repeats", async () => {
+  // Drives the real public loop 4095 times to fill the 4096-entry command capacity, so the
+  // work is genuinely seconds-long under a contended CI runner and cannot be shrunk;
+  // it carries an explicit timeout instead of the 5s default.
+  it("reserves one terminal stop after normal command capacity without growing on repeats", {
+    timeout: 30_000,
+  }, async () => {
     const f = await fixture();
     await f.handle(offer());
     const archive = structuredClone(f.record().archive);

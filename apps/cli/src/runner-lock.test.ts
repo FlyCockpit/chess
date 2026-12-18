@@ -460,14 +460,18 @@ describe("Windows identity contract (cross-platform)", () => {
         }
       });
     `;
-    const client = createWindowsIdentityClient({
+    const clientOptions = {
       candidates: [join(tmpdir(), "definitely-missing-pwsh-binary-xyz"), process.execPath],
       args: ["-e", mockHelper],
       env: process.env as Record<string, string>,
-      timeoutMs: 300,
       idleMs: 1_000,
       maxOutputBytes: 192,
-    });
+    };
+    // Each concern gets a budget matched to its own contract so no assertion can be decided
+    // by the other's timer: the desync/overflow faults depend on the helper's spawn-and-write
+    // latency, while the timeout fault must reach its timer before that latency does.
+    const client = createWindowsIdentityClient({ ...clientOptions, timeoutMs: 5_000 });
+    const timeoutClient = createWindowsIdentityClient({ ...clientOptions, timeoutMs: 300 });
     try {
       const [first, second] = await Promise.all([client.query(101), client.query(102)]);
       expect(first).toBe(`1001|1000|0|${machine}`);
@@ -487,10 +491,11 @@ describe("Windows identity contract (cross-platform)", () => {
         expect(String(splitResults[1].reason)).toMatch(/protocol desync|timed out/);
       }
       // Coalesced multiline desync, output overflow, and timeout all fail closed.
-      await expect(client.query(600)).rejects.toThrow("protocol desync");
+      await expect(client.query(600)).rejects.toThrow("identity helper protocol desync");
       await expect(client.query(700)).rejects.toThrow("output exceeded bound");
-      await expect(client.query(800)).rejects.toThrow("timed out");
+      await expect(timeoutClient.query(800)).rejects.toThrow("identity helper timed out");
     } finally {
+      timeoutClient.close();
       client.close();
     }
   });
