@@ -1,7 +1,7 @@
 import chessEn from "@locales/en-US/chess.json";
 import i18next from "i18next";
 import { describe, expect, it } from "vitest";
-import { BOARD_COLORS, type Canvas2D } from "../board-canvas";
+import { BOARD_COLORS, type Canvas2D, MARK_COLORS } from "../board-canvas";
 import { moveMotion } from "../board-motion";
 import { recordPieces } from "../piece-recorder.test-support";
 import { videoFixtureGame, videoIllegalFixtureGame } from "./video-fixture";
@@ -218,7 +218,7 @@ describe("drawFrame", () => {
     const { ctx, rects } = recordingContext();
     drawFrame(ctx, frameLayout("square"), scene(2));
     const { x, y, square } = frameLayout("square").board;
-    const highlighted = rects.filter((r) => r[4].startsWith("rgba(246"));
+    const highlighted = rects.filter((r) => r[4] === BOARD_COLORS.lastMove);
     // e2 and e4: file e = 4, ranks 2 and 4 → rows 6 and 4.
     expect(highlighted.map((r) => [r[0], r[1]])).toEqual([
       [x + 4 * square, y + 4 * square],
@@ -278,7 +278,7 @@ describe("motion frames", () => {
           return () => {
             const style = String(Reflect.get(target, "strokeStyle"));
             strokes.push(style);
-            if (style === "#e7000b") order.push("ring");
+            if (style === MARK_COLORS.illegal) order.push("ring");
           };
         if (key === "fillText")
           return (text: string) => {
@@ -296,7 +296,7 @@ describe("motion frames", () => {
     expect(texts).toContain("White tried Ng1-e5: not a legal move");
     expect(texts).toContain("White · GPT-4.1 Nano");
     // Both squares ringed in red.
-    expect(strokes.filter((style) => style === "#e7000b")).toHaveLength(2);
+    expect(strokes.filter((style) => style === MARK_COLORS.illegal)).toHaveLength(2);
     // g1's file label is drawn once, over the rings, so the ring does not cover it.
     expect(order.filter((text) => text === "g")).toHaveLength(1);
     expect(order.indexOf("g")).toBeGreaterThan(order.lastIndexOf("ring"));

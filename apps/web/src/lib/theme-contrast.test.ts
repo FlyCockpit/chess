@@ -29,7 +29,8 @@ function oklchToSrgb(l: number, c: number, hue: number): Rgb {
   ];
 }
 
-function token(scope: string, name: string): Rgb {
+/** The raw value of `--name` in `scope`, following one `var()` alias. */
+function declaredValue(scope: string, name: string): string {
   // A scope may span several blocks (the shadcn tokens, then the --cc-* arena
   // palette); the last declaration wins, as in the cascade.
   const blocks = postcss
@@ -41,10 +42,30 @@ function token(scope: string, name: string): Rgb {
     .findLast((node) => node.type === "decl" && node.prop === `--${name}`);
   const value = declaration?.type === "decl" ? declaration.value : "";
   const alias = /^var\(--([\w-]+)\)$/.exec(value);
-  if (alias?.[1]) return token(scope, alias[1]);
+  if (alias?.[1]) return declaredValue(scope, alias[1]);
+  return value;
+}
+
+function token(scope: string, name: string): Rgb {
+  const value = declaredValue(scope, name);
   const match = /^oklch\(([\d.]+) ([\d.]+) ([\d.]+)\)$/.exec(value);
   if (!match) throw new Error(`Unsupported --${name} in ${scope}: ${value}`);
   return oklchToSrgb(Number(match[1]), Number(match[2]), Number(match[3]));
+}
+
+/** A token that carries an alpha channel too (`oklch(L C H / A)`), which `token()`
+ * rejects: the board's halos and the lookup's fill are translucent. */
+function ink(scope: string, name: string): { rgb: Rgb; alpha: number } {
+  return parseOklch(declaredValue(scope, name), `--${name} in ${scope}`);
+}
+
+function parseOklch(value: string, label: string): { rgb: Rgb; alpha: number } {
+  const match = /oklch\(([\d.]+) ([\d.]+) ([\d.]+)(?: \/ ([\d.]+))?\)/.exec(value);
+  if (!match) throw new Error(`Unsupported ${label}: ${value}`);
+  return {
+    rgb: oklchToSrgb(Number(match[1]), Number(match[2]), Number(match[3])),
+    alpha: match[4] === undefined ? 1 : Number(match[4]),
+  };
 }
 
 function over(fg: Rgb, alpha: number, bg: Rgb): Rgb {
@@ -64,6 +85,34 @@ function contrast(a: Rgb, b: Rgb): number {
   const x = luminance(a);
   const y = luminance(b);
   return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05);
+}
+
+/** The OKLab coordinates of a displayed sRGB colour. */
+function toOklab(rgb: Rgb): Rgb {
+  const decode = (v: number) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
+  const [r, g, b] = [decode(rgb[0]), decode(rgb[1]), decode(rgb[2])];
+  const l = Math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
+  const m = Math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
+  const s = Math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+  return [
+    0.2104542553 * l + 0.793617785 * m - 0.0040720468 * s,
+    1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s,
+    0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s,
+  ];
+}
+
+/** Perceptual distance (ΔE_OK). A luminance ratio is blind to a hue wash that keeps
+ * the brightness: a translucent highlight on a square shows up in this one. */
+function deltaE(a: Rgb, b: Rgb): number {
+  const x = toOklab(a);
+  const y = toOklab(b);
+  return Math.hypot(x[0] - y[0], x[1] - y[1], x[2] - y[2]);
+}
+
+/** The OKLCH hue of a displayed sRGB colour, in degrees (0 = pink-red, 150 = green). */
+function hueOf(rgb: Rgb): number {
+  const [, a, b] = toOklab(rgb);
+  return ((Math.atan2(b, a) * 180) / Math.PI + 360) % 360;
 }
 
 describe("theme contrast (WCAG AA)", () => {
@@ -616,5 +665,289 @@ describe("toast placement and touch targets", () => {
     expect(find(":root [data-sileo-viewport] [data-sileo-button]", "height")).toEqual([
       { value: "auto", media: "(pointer: coarse)" },
     ]);
+  });
+});
+
+describe("the Christmas board (one palette in both themes)", () => {
+  // The board's squares, pieces and marks keep one palette in both themes
+  // (`theme-exempt` in index.css), so these are plain measurements of the
+  // literals rather than per-scope ones. The squares and the marks drawn in
+  // index.css are read there; the lookup and illegal tokens live in globals.css.
+  const arena = readFileSync(resolve(import.meta.dirname, "../index.css"), "utf8");
+  const arenaRoot = postcss.parse(arena);
+  /** The last `prop` declared by a rule whose selector list names `selector`. */
+  function boardDecl(selector: string, prop: string): string {
+    const found: string[] = [];
+    arenaRoot.walkRules((rule) => {
+      if (rule.selectors.includes(selector))
+        rule.walkDecls(prop, (decl) => {
+          found.push(decl.value);
+        });
+    });
+    const value = found.at(-1);
+    if (value === undefined) throw new Error(`Missing ${prop} on ${selector} in index.css`);
+    return value;
+  }
+  const board = (selector: string, prop: string) =>
+    parseOklch(boardDecl(selector, prop), `${selector} ${prop}`);
+
+  const green = board(".cc-light", "background").rgb;
+  const red = board(".cc-dark", "background").rgb;
+  /** Each square with the corner label it draws: [name, colour, label selector]. */
+  const squares: [string, Rgb, string][] = [
+    ["the light green square", green, ".cc-light"],
+    ["the dark red square", red, ".cc-dark"],
+  ];
+  const hex = (rgb: Rgb) =>
+    `#${rgb
+      .map((v) =>
+        Math.round(v * 255)
+          .toString(16)
+          .padStart(2, "0"),
+      )
+      .join("")}`;
+
+  it("calibrates the perceptual measure against known colors", () => {
+    expect(deltaE([0, 0, 0], [1, 1, 1])).toBeCloseTo(1, 6);
+    expect(deltaE([0.4, 0.5, 0.6], [0.4, 0.5, 0.6])).toBe(0);
+    expect(toOklab([1, 1, 1])[0]).toBeCloseTo(1, 6);
+  });
+
+  it("is a green and a red, far enough apart to read as a board", () => {
+    // 3.32:1 apart: the rank and file pattern is unmistakable, and the two hues
+    // sit at the same lightness band instead of a harsh black-and-white checker.
+    expect(contrast(green, red)).toBeGreaterThanOrEqual(2);
+    expect(contrast(green, red)).toBeLessThanOrEqual(4.5);
+    // The light square really is the green and the dark one the red: the board is
+    // Christmas in both halves, not a neutral pair that happens to be separable.
+    expect(hueOf(green), "the light square's hue").toBeGreaterThan(120);
+    expect(hueOf(green), "the light square's hue").toBeLessThan(180);
+    expect(hueOf(red), "the dark square's hue").toBeLessThan(45);
+    // The light square is the light one: the two cannot swap and still pass.
+    expect(luminance(green)).toBeGreaterThan(luminance(red));
+  });
+
+  it.each(squares)("both pieces and their labels read on %s", (where, square, labelOn) => {
+    // A piece is its outline (a 1px stroke in the canvas's ink) and its fill; the
+    // white piece's near-white fill only carries a light square's edge by its stroke,
+    // which is why the stroke, not the fill, is what is held to 3:1 there.
+    const whiteFill = board(".cc-white-piece", "fill").rgb;
+    const whiteStroke = board(".cc-white-piece", "stroke").rgb;
+    const blackFill = board(".cc-black-piece", "fill").rgb;
+    const blackStroke = board(".cc-black-piece", "stroke").rgb;
+    expect(
+      contrast(whiteStroke, square),
+      `${where}: the white piece's dark stroke`,
+    ).toBeGreaterThanOrEqual(3);
+    expect(contrast(blackFill, square), `${where}: the black piece's fill`).toBeGreaterThanOrEqual(
+      3,
+    );
+    expect(
+      contrast(blackStroke, square),
+      `${where}: the black piece's stroke`,
+    ).toBeGreaterThanOrEqual(3);
+    // At least one of the two inks defines the piece on this square.
+    expect(
+      Math.max(contrast(whiteFill, square), contrast(whiteStroke, square)),
+    ).toBeGreaterThanOrEqual(3);
+    // The corner rank/file label painted on this square.
+    expect(
+      contrast(board(labelOn, "color").rgb, square),
+      `${where}: its corner label`,
+    ).toBeGreaterThanOrEqual(3);
+  });
+
+  it("keeps the white piece white-on-red, the case the palette change created", () => {
+    // The white piece sits on the red square in half the positions: its fill is
+    // 4.40:1 there, so the piece is a light shape on red, not just an outline.
+    expect(contrast(board(".cc-white-piece", "fill").rgb, red)).toBeGreaterThanOrEqual(3);
+  });
+
+  it("keeps last-move and selected readable on both squares, selected the stronger", () => {
+    const last = board(".cc-last", "box-shadow");
+    const selected = board(".cc-selected", "box-shadow");
+    // One gold wash at two strengths: a 35 % amber was almost invisible on the
+    // light square (0.06 ΔE), and an amber wash over a red square barely separates.
+    expect(last.alpha).toBeLessThan(selected.alpha);
+    const whiteStroke = board(".cc-white-piece", "stroke").rgb;
+    const blackFill = board(".cc-black-piece", "fill").rgb;
+    const wash = (wash: { rgb: Rgb; alpha: number }, square: Rgb) =>
+      over(wash.rgb, wash.alpha, square);
+    for (const [where, square] of squares) {
+      // A wash changes the hue without changing the lightness much, so its
+      // visibility is the perceptual distance, not a luminance ratio.
+      expect(
+        deltaE(wash(last, square), square),
+        `${where}: the last-move wash`,
+      ).toBeGreaterThanOrEqual(0.08);
+      expect(
+        deltaE(wash(selected, square), square),
+        `${where}: the selected wash`,
+      ).toBeGreaterThanOrEqual(0.14);
+      expect(
+        deltaE(wash(selected, square), wash(last, square)),
+        `${where}: selected stands out from last-move`,
+      ).toBeGreaterThanOrEqual(0.04);
+      // A piece on a highlighted square is still a piece: 4.1:1 or better.
+      for (const ink of [
+        ["the white piece's stroke", whiteStroke],
+        ["the black piece's fill", blackFill],
+      ] as [string, Rgb][]) {
+        expect(
+          contrast(ink[1], wash(last, square)),
+          `${where}: ${ink[0]} on the last-move wash`,
+        ).toBeGreaterThanOrEqual(3);
+        expect(
+          contrast(ink[1], wash(selected, square)),
+          `${where}: ${ink[0]} on the selected wash`,
+        ).toBeGreaterThanOrEqual(3);
+      }
+    }
+  });
+
+  it("draws the legal-move dot as an opaque core inside a light halo", () => {
+    // The 35 %-alpha dot fell to 1.75:1 on the red square: an opaque core in the
+    // board's dark ink plus the light halo is what the lookup marks already do.
+    const dot = board(".cc-target", "background");
+    const halo = board(".cc-target", "box-shadow");
+    expect(dot.alpha).toBe(1);
+    expect(halo.alpha).toBeGreaterThan(0.5);
+    for (const [where, square] of squares) {
+      expect(contrast(dot.rgb, square), `${where}: the dot's core`).toBeGreaterThanOrEqual(3);
+      // The dot's halo is what separates it from the dark square.
+      expect(
+        Math.max(contrast(dot.rgb, square), contrast(over(halo.rgb, halo.alpha, square), square)),
+        `${where}: the dot against the square`,
+      ).toBeGreaterThanOrEqual(3);
+    }
+    expect(contrast(over(halo.rgb, halo.alpha, red), red)).toBeGreaterThanOrEqual(3);
+  });
+
+  it("edges the capture ring so the gold reads on the light and the red square", () => {
+    // A flat ring cannot clear 3:1 on both squares (gold is 1.05:1 on the light
+    // here), so the ring is gold with the dark ink around it: the pair reads on both.
+    const ring = board(".cc-capture-target", "border");
+    const edge = board(".cc-capture-target", "box-shadow");
+    expect(edge.alpha).toBe(1);
+    expect(contrast(ring.rgb, edge.rgb), "gold against its dark edge").toBeGreaterThanOrEqual(3);
+    for (const [where, square] of squares) {
+      expect(
+        contrast(edge.rgb, square),
+        `${where}: the capture ring's dark edge`,
+      ).toBeGreaterThanOrEqual(3);
+      expect(
+        Math.max(contrast(ring.rgb, square), contrast(edge.rgb, square)),
+        `${where}: the capture ring against the square`,
+      ).toBeGreaterThanOrEqual(3);
+    }
+    // On the red square the gold itself is the visible band (3.47:1).
+    expect(contrast(ring.rgb, red)).toBeGreaterThanOrEqual(3);
+  });
+
+  it("focuses a square with a ring that clears 3:1 on both squares", () => {
+    // The amber ring it replaced was 1.61:1 on the light square.
+    const focus = board(".cc-square:focus-visible", "outline");
+    expect(focus.alpha).toBe(1);
+    for (const [where, square] of squares)
+      expect(contrast(focus.rgb, square), `${where}: the focus ring`).toBeGreaterThanOrEqual(3);
+  });
+
+  it.each(scopes)("%s the lookup marks read on both squares", (scope) => {
+    // A blue mark on a red square is the collision this palette had to fix: the
+    // L0.34 mark was 2.60:1 there. It is a deeper blue now, with the light halo
+    // around it, and the looked-up square's fill stays a wash, not a solid.
+    const mark = ink(scope, "cc-lookup-mark");
+    const halo = ink(scope, "cc-lookup-halo");
+    const fill = ink(scope, "cc-lookup-fill");
+    for (const [where, square] of squares) {
+      expect(contrast(mark.rgb, square), `${where}: the lookup mark`).toBeGreaterThanOrEqual(3);
+      const washed = over(fill.rgb, fill.alpha, square);
+      expect(deltaE(washed, square), `${where}: the lookup fill`).toBeGreaterThanOrEqual(0.1);
+      expect(
+        contrast(mark.rgb, washed),
+        `${where}: the lookup mark on its fill`,
+      ).toBeGreaterThanOrEqual(3);
+      expect(
+        Math.max(contrast(mark.rgb, square), contrast(over(halo.rgb, halo.alpha, square), square)),
+        `${where}: the lookup halo`,
+      ).toBeGreaterThanOrEqual(3);
+    }
+    // The halo is what carries the mark over the dark square's edge.
+    expect(contrast(over(halo.rgb, halo.alpha, red), red)).toBeGreaterThanOrEqual(3);
+  });
+
+  it.each(scopes)("%s the illegal ring survives on the red square", (scope) => {
+    // --cc-illegal-mark was the light theme's --destructive red: 1.02:1 on the red
+    // square and 0.07 ΔE from it, i.e. invisible. The deep red clears 3:1 there and
+    // stays distinct in hue, and the halo brackets it on the light square.
+    const mark = ink(scope, "cc-illegal-mark");
+    const halo = ink(scope, "cc-illegal-halo");
+    const inkFg = ink(scope, "cc-illegal-fg");
+    for (const [where, square] of squares) {
+      expect(contrast(mark.rgb, square), `${where}: the illegal mark`).toBeGreaterThanOrEqual(3);
+      expect(
+        Math.max(contrast(mark.rgb, square), contrast(over(halo.rgb, halo.alpha, square), square)),
+        `${where}: the illegal ring against the square`,
+      ).toBeGreaterThanOrEqual(3);
+    }
+    expect(
+      deltaE(mark.rgb, red),
+      "the mark is distinct from the red square",
+    ).toBeGreaterThanOrEqual(0.2);
+    // The caption writes light text on the mark.
+    expect(contrast(inkFg.rgb, mark.rgb)).toBeGreaterThanOrEqual(4.5);
+    expect(contrast(over(halo.rgb, halo.alpha, red), red)).toBeGreaterThanOrEqual(3);
+    // The ring is drawn in three bands: halo, mark, halo (index.css).
+    const bands = boardDecl(".cc-illegal-ring", "box-shadow");
+    expect(bands.match(/var\(--cc-illegal-(?:halo|mark)\)/g)).toEqual([
+      "var(--cc-illegal-halo)",
+      "var(--cc-illegal-mark)",
+      "var(--cc-illegal-halo)",
+    ]);
+  });
+
+  it("keeps the lookup and illegal marks one value in both themes", () => {
+    // They sit on the fixed board, so a per-theme value would be a drift bug.
+    for (const name of ["cc-lookup-mark", "cc-lookup-halo", "cc-lookup-fill"]) {
+      expect(declaredValue(".dark", name), name).toBe(declaredValue(":root", name));
+    }
+    for (const name of ["cc-illegal-mark", "cc-illegal-halo", "cc-illegal-fg"]) {
+      expect(declaredValue(".dark", name), name).toBe(declaredValue(":root", name));
+    }
+  });
+
+  it("draws the canvas board in the same palette as the DOM board", () => {
+    // board-canvas.ts draws the share PNG and every video frame on an OffscreenCanvas
+    // in a worker, so it cannot read the CSS: its hexes are pinned to the squares and
+    // the marks here, so the two boards cannot drift apart.
+    const canvas = readFileSync(
+      resolve(import.meta.dirname, "../components/chess/board-canvas.ts"),
+      "utf8",
+    );
+    expect(canvas).toContain(`light: "${hex(green)}"`);
+    expect(canvas).toContain(`dark: "${hex(red)}"`);
+    expect(canvas).toContain(`illegal: "${hex(ink(":root", "cc-illegal-mark").rgb)}"`);
+    expect(canvas).toContain(`lookup: "${hex(ink(":root", "cc-lookup-mark").rgb)}"`);
+    const gold = board(".cc-last", "box-shadow");
+    expect(canvas).toContain(
+      `lastMove: "rgba(${gold.rgb.map((v) => Math.round(v * 255)).join(", ")}, ${gold.alpha})"`,
+    );
+  });
+
+  it("measures the retired palette as failing, so the checks discriminate", () => {
+    // The old dark square (a muted green) left the black piece at 2.83:1.
+    const oldDark = oklchToSrgb(0.49, 0.055, 160);
+    expect(contrast(board(".cc-black-piece", "fill").rgb, oldDark)).toBeLessThan(3);
+    // The old cream square and the old amber focus ring, 1.61:1 on it.
+    expect(contrast(oklchToSrgb(0.75, 0.2, 80), oklchToSrgb(0.86, 0.026, 100))).toBeLessThan(3);
+    // The 35 %-alpha legal-move dot composited onto the red square.
+    expect(contrast(over(oklchToSrgb(0.2, 0.04, 170), 0.35, red), red)).toBeLessThan(3);
+    // The old --destructive illegal mark on the red square.
+    expect(contrast(oklchToSrgb(0.577, 0.245, 27.325), red)).toBeLessThan(1.2);
+    // The old L0.34 lookup mark on the red square.
+    expect(contrast(oklchToSrgb(0.34, 0.14, 262), red)).toBeLessThan(3);
+    // The old 35 % amber last-move wash on the light green square.
+    const oldWash = over(oklchToSrgb(0.82, 0.15, 95), 0.35, green);
+    expect(deltaE(oldWash, green)).toBeLessThan(0.08);
   });
 });
