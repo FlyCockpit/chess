@@ -14,6 +14,7 @@ import { SUPPORTED_LOCALES } from "@cockpit-chess/config/locales";
 import prisma, { type Prisma } from "@cockpit-chess/db";
 import { isEmailConfigured, renderInviteUser, sendEmail } from "@cockpit-chess/mailer";
 import { ORPCError } from "@orpc/server";
+import { isAPIError } from "better-auth/api";
 import { z } from "zod";
 import { adminOr404Procedure } from "../index";
 import { requestAccountDeletion } from "../lib/account-deletion";
@@ -351,17 +352,25 @@ export const usersRouter = {
         userId = created.user.id;
       } catch (err) {
         if (err instanceof ORPCError) throw err;
-        const message = err instanceof Error ? err.message : "Failed to invite user";
-        if (/already exists|already in use|duplicate/i.test(message)) {
-          throw new ORPCError("CONFLICT", {
-            message: "A user with that email already exists.",
-          });
-        }
-        if (/sign-?up.*disabled|disabled.*sign-?up/i.test(message)) {
-          throw new ORPCError("BAD_REQUEST", {
-            message:
-              "Account creation is disabled by the auth configuration. Ask an admin to check the invite setup.",
-          });
+        // better-auth throws typed APIError values, so branch on the error code
+        // (stable across releases and locales) instead of the message text.
+        // Admin createUser duplicates throw USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL
+        // (better-auth 1.7.30 admin/error-codes; USER_ALREADY_EXISTS kept as a
+        // defensive fallback); EMAIL_PASSWORD_SIGN_UP_DISABLED is a literal in
+        // core sign-up, not a BASE_ERROR_CODES member.
+        if (isAPIError(err)) {
+          const code = err.body?.code;
+          if (code === "USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL" || code === "USER_ALREADY_EXISTS") {
+            throw new ORPCError("CONFLICT", {
+              message: "A user with that email already exists.",
+            });
+          }
+          if (code === "EMAIL_PASSWORD_SIGN_UP_DISABLED") {
+            throw new ORPCError("BAD_REQUEST", {
+              message:
+                "Account creation is disabled by the auth configuration. Ask an admin to check the invite setup.",
+            });
+          }
         }
         // Log only name+message — the generated password was just passed to
         // auth.api.createUser, so we don't dump the raw error object in case

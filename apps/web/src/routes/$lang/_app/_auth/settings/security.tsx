@@ -626,7 +626,11 @@ function Enable2FASection() {
 function Disable2FASection() {
   const [showConfirm, setShowConfirm] = useState(false);
   const [password, setPassword] = useState("");
+  // Better-Auth refused the password: said under the field, as in the Enable
+  // flow (`Enable2FASection` / `TwoFactorPasswordConfirm`), not only toasted.
+  const [passwordError, setPasswordError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
+  const passwordInput = useRef<HTMLInputElement>(null);
   const { t } = useTranslation(["settings", "auth", "common"]);
   const { data: appConfig } = useQuery(orpc.appConfig.queryOptions());
   const ssoEnabled = appConfig?.ssoEnabled === true;
@@ -642,11 +646,19 @@ function Disable2FASection() {
       });
       if (result.error) {
         console.error("[settings.security.twoFactor.disable]", result.error);
-        toast.error(
-          result.error.code === "INVALID_PASSWORD"
-            ? t("settings:security.currentPasswordMismatch")
-            : friendly(result.error, t("settings:security.couldNotDisable")),
-        );
+        // A wrong password is the field's fault: put the mismatch copy right
+        // under it and hand focus back with the text selected, ready to fix.
+        // Everything else (rate limit, server failure, offline) is not the
+        // field's fault and keeps the friendly toast.
+        if (result.error.code === "INVALID_PASSWORD") {
+          setPasswordError(t("settings:security.currentPasswordMismatch"));
+          queueMicrotask(() => {
+            passwordInput.current?.focus();
+            passwordInput.current?.select();
+          });
+          return;
+        }
+        toast.error(friendly(result.error, t("settings:security.couldNotDisable")));
         return;
       }
       toast.success(t("settings:security.disabledSuccess"));
@@ -674,14 +686,25 @@ function Disable2FASection() {
         <Label htmlFor="disable-password">{t("auth:fields.password")}</Label>
         <Input
           id="disable-password"
+          ref={passwordInput}
           type="password"
           autoComplete="current-password"
           value={password}
-          onChange={(e) => setPassword(e.target.value)}
+          aria-invalid={passwordError ? true : undefined}
+          aria-describedby={passwordError ? "disable-password-error" : undefined}
+          onChange={(e) => {
+            setPassword(e.target.value);
+            setPasswordError(null);
+          }}
           onKeyDown={(e) => {
             if (e.key === "Enter") handleDisable();
           }}
         />
+        {passwordError && (
+          <p id="disable-password-error" role="alert" className="text-sm text-destructive">
+            {passwordError}
+          </p>
+        )}
       </div>
       <div className="flex gap-2">
         <Button
@@ -698,6 +721,7 @@ function Disable2FASection() {
           disabled={isLoading}
           onClick={() => {
             setPassword("");
+            setPasswordError(null);
             setShowConfirm(false);
           }}
         >

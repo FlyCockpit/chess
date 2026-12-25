@@ -17,4 +17,8 @@ export const webVars = {
   VITE_SERVER_URL: originUrl("VITE_SERVER_URL").optional(),
   VITE_DEV_PORT: z.coerce.number().int().min(1).max(65_535).optional(),
   VITE_DEV_SERVER_URL: originUrl("VITE_DEV_SERVER_URL").optional(),
+  // Opt-in TanStack devtools in `vite dev` only (import.meta.env.DEV). Never a
+  // build-time or production knob: production bundles keep the devtools
+  // packages out of their graph regardless of this value.
+  VITE_DEVTOOLS: z.string().optional(),
 };

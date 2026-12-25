@@ -38,6 +38,7 @@ export function createServerLifecycle() {
   let claimed = false;
   let exitCode = 0;
   const shutdownHooks: Array<() => void> = [];
+  const beforeListenHooks: Array<() => Promise<void> | void> = [];
   const transportDrains: Array<() => Promise<void>> = [];
   const postHttpDrains: Array<(budgetMs: number) => Promise<void>> = [];
   const activeRequests = new Set<Promise<void>>();
@@ -253,6 +254,14 @@ export function createServerLifecycle() {
     },
     isShuttingDown: () => startup.signal.aborted,
     isWorkerReady: () => !startup.signal.aborted && (runtime?.isReady() ?? false),
+    // DB-touching startup work that must wait for Postgres/Redis readiness but
+    // finish before the port accepts traffic. Runs after the readiness waits
+    // and the embedded worker start, before listen(); refuses registration
+    // after shutdown began, like onShutdown.
+    beforeListen(hook: () => Promise<void> | void) {
+      if (startup.signal.aborted) throw new Error("Server startup cancelled.");
+      beforeListenHooks.push(hook);
+    },
     async start(listen: (onListening: () => void) => NonNullable<typeof server>) {
       if (claimed) throw new Error("Server already started; restart the process to re-enter.");
       claimed = true;
@@ -271,6 +280,11 @@ export function createServerLifecycle() {
             },
           });
           runtime = await starting;
+        }
+        requireRunning();
+        for (const hook of beforeListenHooks) {
+          requireRunning();
+          await hook();
         }
         requireRunning();
         server = listen(() => {

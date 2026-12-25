@@ -20,6 +20,13 @@ const BOOTSTRAP_TOKEN_INVALID = "BOOTSTRAP_TOKEN_INVALID";
 const BOOTSTRAP_EMAIL_NOT_ALLOWED = "BOOTSTRAP_EMAIL_NOT_ALLOWED";
 const BOOTSTRAP_EMAIL_TAKEN = "BOOTSTRAP_EMAIL_TAKEN";
 
+/**
+ * Distinct from `SETUP_LINK_INVALID` so the web reset-password page can say
+ * "that email already has an account" instead of claiming the link expired:
+ * the link itself is still valid, only the address is taken.
+ */
+const SETUP_EMAIL_TAKEN = "SETUP_EMAIL_TAKEN";
+
 /** `[audit]` event name for claim attempts (the issuing route logs `setup.first_admin`). */
 const SETUP_CLAIM_AUDIT_EVENT = "setup.first_admin_claim";
 
@@ -153,6 +160,12 @@ export const setupRouter = {
         throw new ORPCError(SETUP_LINK_INVALID, {
           status: 400,
           message: "This setup link has expired, was replaced, or was already used.",
+        });
+      }
+      if (result.kind === "email_taken") {
+        throw new ORPCError(SETUP_EMAIL_TAKEN, {
+          status: 409,
+          message: "An account with that email already exists. Choose a different email address.",
         });
       }
       if (result.kind !== "claimed") {

@@ -91,6 +91,7 @@
     "@cockpit-chess/env": "workspace:*",
     "@cockpit-chess/mailer": "workspace:*",
     "@cockpit-chess/queue": "workspace:*",
+    "better-auth": "catalog:",
     "rate-limiter-flexible": "catalog:",
     "zod": "catalog:",
     "@cockpit-chess/chess": "workspace:*"

@@ -269,3 +269,57 @@ describe("appConfig", () => {
     expect(db.verification.findFirst).not.toHaveBeenCalled();
   });
 });
+
+describe("privateData", () => {
+  // The raw Better-Auth session user row carries operational bookkeeping this
+  // RPC must never hand to the browser (ban/deletion fields, alert state, …).
+  // The pick-list in `routers/index.ts` selects exactly the fields the web
+  // client renders; these fixtures carry an EXTRA field so the narrowing
+  // assertion would fail if the handler ever returned the raw row again.
+  const sessionUser = {
+    id: "u1",
+    name: "Ada",
+    email: "ada@example.test",
+    emailVerified: true,
+    image: null,
+    twoFactorEnabled: true,
+    locale: "en-US",
+    role: "user",
+    // fields the pick-list must NOT disclose:
+    banned: null,
+    banExpires: null,
+    banReason: null,
+    deletionState: "none",
+    deletionCursor: null,
+    deletionAttempts: 0,
+    operationalAlerts: false,
+  };
+  const protectedContext = {
+    session: { user: sessionUser, session: { id: "s1", userId: "u1" } },
+    clientIp: "127.0.0.1",
+  } as unknown as Context;
+
+  it("discloses only the picked user fields to a signed-in client", async () => {
+    const client = createRouterClient(appRouter, { context: protectedContext });
+    const data = await client.privateData();
+
+    expect(data.message).toBe("This is private");
+    expect(data.user).toEqual({
+      id: "u1",
+      name: "Ada",
+      email: "ada@example.test",
+      emailVerified: true,
+      image: null,
+      twoFactorEnabled: true,
+      locale: "en-US",
+      role: "user",
+    });
+  });
+
+  it("stays a protected procedure: a sessionless context is rejected before any data is built", async () => {
+    const client = createRouterClient(appRouter, { context: publicContext });
+    // The 2FA/authenticated chain runs before the handler, so an anonymous
+    // caller never reaches the pick-list — the guard is the disclosure control.
+    await expect(client.privateData()).rejects.toMatchObject({ code: "UNAUTHORIZED" });
+  });
+});

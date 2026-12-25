@@ -607,22 +607,57 @@ describe("usersRouter", () => {
       ]);
     });
 
-    it("translates a duplicate-email error into a CONFLICT", async () => {
-      authApi.api.createUser.mockRejectedValue(new Error("User already exists"));
+    // The real better-auth APIError: admin createUser duplicates throw
+    // USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL (better-auth 1.7.30 admin
+    // error-codes), which the router must translate by code, not message text.
+    it("translates a duplicate-email APIError into a CONFLICT", async () => {
+      const { APIError } = await import("better-auth/api");
+      authApi.api.createUser.mockRejectedValue(
+        APIError.from("BAD_REQUEST", {
+          code: "USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL",
+          message: "User already exists. Use another email.",
+        }),
+      );
 
       const client = createRouterClient(usersRouter, { context: buildContext() });
       await expect(
         client.invite({ email: "dup@example.com", name: "Dup", locale: "en-US" }),
       ).rejects.toSatisfy((e: ORPCError<string, unknown>) => {
         expect(e.code).toBe("CONFLICT");
+        expect(e.message).toMatch(/already exists/i);
         return true;
       });
       expect(sendEmailMock).not.toHaveBeenCalled();
     });
 
-    it("surfaces a clear error if auth configuration blocks account creation", async () => {
+    // Defensive fallback: better-auth also defines USER_ALREADY_EXISTS for
+    // other admin endpoints; the router accepts both spellings.
+    it("accepts the shorter USER_ALREADY_EXISTS code as a CONFLICT too", async () => {
+      const { APIError } = await import("better-auth/api");
       authApi.api.createUser.mockRejectedValue(
-        new Error("Sign-up is currently disabled. Contact an admin if you need access."),
+        APIError.from("BAD_REQUEST", {
+          code: "USER_ALREADY_EXISTS",
+          message: "User already exists.",
+        }),
+      );
+
+      const client = createRouterClient(usersRouter, { context: buildContext() });
+      await expect(
+        client.invite({ email: "dup@example.com", name: "Dup", locale: "en-US" }),
+      ).rejects.toMatchObject({ code: "CONFLICT" });
+      expect(sendEmailMock).not.toHaveBeenCalled();
+    });
+
+    // EMAIL_PASSWORD_SIGN_UP_DISABLED is a literal in core sign-up (not a
+    // BASE_ERROR_CODES member); admin createUser never throws it today, but
+    // the code check is defensive and stable across message rewording.
+    it("surfaces a clear error when a coded sign-up-disabled APIError arrives", async () => {
+      const { APIError } = await import("better-auth/api");
+      authApi.api.createUser.mockRejectedValue(
+        APIError.from("BAD_REQUEST", {
+          code: "EMAIL_PASSWORD_SIGN_UP_DISABLED",
+          message: "Email and password sign up is not enabled",
+        }),
       );
 
       const client = createRouterClient(usersRouter, { context: buildContext() });
@@ -631,6 +666,23 @@ describe("usersRouter", () => {
       ).rejects.toSatisfy((e: ORPCError<string, unknown>) => {
         expect(e.code).toBe("BAD_REQUEST");
         expect(e.message).toMatch(/account creation is disabled/i);
+        return true;
+      });
+      expect(sendEmailMock).not.toHaveBeenCalled();
+    });
+
+    // No recognized code (including a message that merely looks like the old
+    // regexes) falls through to the sanitized 500 — the coded branches above
+    // must not widen into message matching again.
+    it("answers 500 for an uncoded failure even when the message mentions duplicates", async () => {
+      authApi.api.createUser.mockRejectedValue(new Error("User already exists"));
+
+      const client = createRouterClient(usersRouter, { context: buildContext() });
+      await expect(
+        client.invite({ email: "dup@example.com", name: "Dup", locale: "en-US" }),
+      ).rejects.toSatisfy((e: ORPCError<string, unknown>) => {
+        expect(e.code).toBe("INTERNAL_SERVER_ERROR");
+        expect(e.message).toMatch(/couldn't create that account/i);
         return true;
       });
       expect(sendEmailMock).not.toHaveBeenCalled();

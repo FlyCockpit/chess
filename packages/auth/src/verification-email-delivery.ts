@@ -30,6 +30,8 @@ export interface VerificationEmailPayload {
   email: string;
   url: string;
   locale?: string | null;
+  /** Reset-flow only: the minted reset token, for the send-then-record ordering. */
+  token?: string;
 }
 
 export interface VerificationEmailDispatcher {

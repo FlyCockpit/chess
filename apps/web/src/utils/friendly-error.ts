@@ -125,6 +125,24 @@ export function codeFailureMessage(error: unknown, invalidCode: string): string 
   return isCodeRejection(error) ? invalidCode : authRequestFailure(error);
 }
 
+/**
+ * True for an oRPC error carrying an application code — the current shape is
+ * `error.code` at the top level (`isSetupLinkInvalid` in the reset-password
+ * page predates the `data.code` envelope some oRPC versions document, so both
+ * are accepted here). Use for protocol decisions (which card/branch to show);
+ * user-facing copy still comes from `friendly()` or the caller's own strings.
+ */
+export function isErrorCode(error: unknown, ...codes: string[]): boolean {
+  const e = asErrorShape(error);
+  if (!e) return false;
+  const data = e.data;
+  const dataCode =
+    data && typeof data === "object" && "code" in data && typeof data.code === "string"
+      ? data.code
+      : undefined;
+  return codes.some((code) => e.code === code || dataCode === code);
+}
+
 type ErrorShape = {
   status?: number;
   code?: string;

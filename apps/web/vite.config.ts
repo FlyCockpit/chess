@@ -234,7 +234,17 @@ export default defineConfig(({ mode }) => {
 
   return {
     envDir,
-    plugins: [tailwindcss(), tanstackStart(), react(), pwaPlugins, generateSWAfterClientBuild],
+    plugins: [
+      tailwindcss(),
+      // Colocated route tests (`-foo.test.tsx` beside the route file) are not
+      // routes; the leading dash already hides them from the router, and this
+      // makes that explicit for any `*.test.*` sibling. A string is the
+      // documented shape of this option.
+      tanstackStart({ router: { routeFileIgnorePattern: "\\.test\\." } }),
+      react(),
+      pwaPlugins,
+      generateSWAfterClientBuild,
+    ],
     define: {
       __APP_VERSION__: JSON.stringify(buildVersion),
     },

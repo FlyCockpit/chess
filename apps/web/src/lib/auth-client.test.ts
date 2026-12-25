@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from "vitest";
 
 const { fetchMock, mounted } = vi.hoisted(() => {
   const fetchMock = vi.fn<typeof fetch>();
@@ -239,6 +239,54 @@ describe("authClient identity transport", () => {
       unsubscribe();
       client.clear();
     }
+  });
+  it("hands privateData's narrowed user contract to query consumers, never the raw session row", async () => {
+    // The server answers with the explicit pick-list
+    // (packages/api/src/routers/index.ts): this fixture mirrors it exactly.
+    // The key-set assertions below fail if the payload widens — say, back to
+    // the raw Better-Auth row with its ban/deletion bookkeeping.
+    fetchMock.mockImplementation(async () =>
+      Response.json({
+        json: {
+          message: "This is private",
+          user: {
+            id: "a",
+            email: "ada@example.test",
+            name: "Ada",
+            emailVerified: true,
+            role: "user",
+            twoFactorEnabled: true,
+            locale: "en-US",
+            image: null,
+          },
+        },
+      }),
+    );
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const pending = client.fetchQuery(orpc.privateData.queryOptions());
+    await settle();
+    const data = await pending;
+    expect(data.message).toBe("This is private");
+    // Compile-time: the client type narrows to exactly the picked fields —
+    // `banReason`/`deletionState` on the type here would mean the procedure
+    // leaks the raw row again.
+    expectTypeOf(Object.keys(data.user ?? {})).toEqualTypeOf<Array<string>>();
+    type User = NonNullable<typeof data.user>;
+    expectTypeOf<keyof User>().toEqualTypeOf<
+      "id" | "email" | "name" | "emailVerified" | "role" | "twoFactorEnabled" | "locale" | "image"
+    >();
+    // Runtime: the consumer reads the picked shape and nothing else arrives.
+    expect(data.user).toEqual({
+      id: "a",
+      email: "ada@example.test",
+      name: "Ada",
+      emailVerified: true,
+      role: "user",
+      twoFactorEnabled: true,
+      locale: "en-US",
+      image: null,
+    });
+    client.clear();
   });
   it("withholds private transport responses sent before an account-free discard", async () => {
     let respond!: (response: Response) => void;

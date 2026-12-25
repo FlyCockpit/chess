@@ -1573,7 +1573,11 @@ describe("fixed official ledger template", () => {
     const folders = readdirSync(directory).filter(
       (name) => name !== "migration_lock.toml" && !name.startsWith("."),
     );
-    assert.deepEqual(folders, ["0_init"]);
+    // The immutable baseline sorts first; every later folder is a per-PR
+    // migration (`pnpm db:migrate <name>`) or a release squash — the folder set
+    // legitimately grows with every schema PR (docs/schema-migrations.md), so
+    // only the baseline itself is pinned here, not the folder list.
+    assert.equal(folders[0], "0_init");
     const sql = readFileSync(new URL("0_init/migration.sql", directory), "utf8");
     assert.equal(sql.split(block).length, 2);
     assert.deepEqual(

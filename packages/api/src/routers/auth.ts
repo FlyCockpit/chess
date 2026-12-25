@@ -52,6 +52,52 @@ const consumeVerifyEmailTransportBudget = createProcedureBudget({
 });
 
 /**
+ * Every call here used to open a real SMTP handshake, so a burst of login
+ * attempts (one user, a credential-stuffing run, or a caught-up retry loop)
+ * multiplied into just as many outbound connections — the exact amplification
+ * the budget above exists to bound. A cached answer serves the same fleet for
+ * at most one handshake per {@link VERIFY_EMAIL_TRANSPORT_CACHE_TTL_MS}:
+ *
+ * - Single-flight: concurrent callers during an in-flight probe share its
+ *   promise instead of stacking their own handshakes.
+ * - 60s TTL: an SMTP outage is detected within a minute (a stale `ok: true`
+ * never outlives a login's realistic retry window), and a recovery is seen
+ *   within a minute too.
+ * - Fail-closed on a failed probe itself: a rejected `verifyTransport()` is
+ *   cached as `{ ok: false }` rather than rethrown, so one transport error
+ *   cannot take down every concurrent login.
+ * - The in-flight entry is cleared on settlement, so the next call after the
+ *   TTL starts a fresh probe (no permanently poisoned promise).
+ */
+const VERIFY_EMAIL_TRANSPORT_CACHE_TTL_MS = 60_000;
+
+const verifyEmailTransportCache: {
+  probe: Promise<boolean> | undefined;
+  expiresAt: number;
+} = { probe: undefined, expiresAt: 0 };
+
+function verifyEmailTransportCached(): Promise<boolean> {
+  const now = Date.now();
+  if (verifyEmailTransportCache.probe && now < verifyEmailTransportCache.expiresAt) {
+    return verifyEmailTransportCache.probe;
+  }
+  const probe = verifyTransport().catch(() => false);
+  verifyEmailTransportCache.probe = probe;
+  verifyEmailTransportCache.expiresAt = now + VERIFY_EMAIL_TRANSPORT_CACHE_TTL_MS;
+  return probe;
+}
+
+/**
+ * Test-only module-state reset for the shared transport-probe cache, so one
+ * test's cached answer cannot leak into another. Not part of the RPC surface
+ * (a router object may only contain procedures, hence the module-level export).
+ */
+export function resetVerifyEmailTransportCacheForTests(): void {
+  verifyEmailTransportCache.probe = undefined;
+  verifyEmailTransportCache.expiresAt = 0;
+}
+
+/**
  * Keyed on the resolved client IP. `resolveClientIp` never returns undefined —
  * when it cannot identify a caller it returns the literal string `"unknown"`,
  * which is truthy — so compare against the sentinel, not truthiness. There
@@ -103,8 +149,10 @@ export const authRouter = {
    * throwing so the client can branch cleanly.
    */
   verifyEmailTransport: publicProcedure.handler(async ({ context }) => {
+    // Fail-closed budget FIRST: a refused call must never reach SMTP (nor
+    // warm the shared transport cache).
     await consumeVerifyEmailTransportBudget(verifyEmailTransportBudgetKey(context.clientIp));
-    return { ok: await verifyTransport() };
+    return { ok: await verifyEmailTransportCached() };
   }),
   /**
    * Persist the signed-in user's preferred UI locale. Called silently from

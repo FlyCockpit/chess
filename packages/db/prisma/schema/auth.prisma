@@ -73,6 +73,10 @@ model Session {
 
   @@unique([token])
   @@index([userId])
+  // Backs the admin setRole/delete session revocations and the credential-
+  // revocation/CLI sweeps that select sessions by `impersonatedBy`
+  // (users.ts, credential-revocation.ts).
+  @@index([impersonatedBy])
   // Backs the daily expired-token sweep (`reap-expired-auth-tokens`), which
   // selects id pages by `expiresAt < now`. Matches Verification.
   @@index([expiresAt])
@@ -113,6 +117,12 @@ model Verification {
   expiresAt  DateTime
 
   @@index([identifier])
+  // Backs the password-sign-in-fence and reset-link cleanups that select
+  // verification rows by `value` (the user id they fence) alongside identifier.
+  // Hash rather than B-tree because Better-Auth stores database-backed OAuth
+  // state JSON in `value`, which can exceed PostgreSQL's ~2704-byte B-tree
+  // index entry limit; lookups on `value` are equality checks.
+  @@index([value], type: Hash)
   @@index([expiresAt])
   @@map("verification")
 }

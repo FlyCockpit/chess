@@ -13,10 +13,19 @@ type FormApi = {
   handleSubmit: () => Promise<void>;
 };
 const fixture = vi.hoisted(() => ({
-  search: { token: "reset-token", error: undefined as string | undefined },
+  search: {
+    token: "reset-token",
+    error: undefined as string | undefined,
+    invite: undefined as 1 | undefined,
+    setup: undefined as 1 | undefined,
+  },
   lang: "en-US",
   configState: "success" as "success" | "refetch-error" | "load-error",
   resetPassword: vi.fn(),
+  /** `orpc.setup.claimFirstAdmin`'s mutateAsync, controlled per test. */
+  claimMutateAsync: vi.fn(),
+  toastError: vi.fn(),
+  toastSuccess: vi.fn(),
   navigate: vi.fn(),
   markAnonymousOnlyRoute: vi.fn(),
   formApis: new Set<FormApi>(),
@@ -31,7 +40,7 @@ vi.mock("@tanstack/react-router", async (importOriginal) => ({
   }),
   redirect: (options: unknown) => ({ redirect: options }),
   useNavigate: () => fixture.navigate,
-  Link: ({ children }: { children: ReactNode }) => <a>{children}</a>,
+  Link: ({ children, to }: { children: ReactNode; to?: string }) => <a data-to={to}>{children}</a>,
 }));
 vi.mock("@tanstack/react-query", () => ({
   useQuery: () => ({
@@ -40,7 +49,7 @@ vi.mock("@tanstack/react-query", () => ({
     isLoadingError: fixture.configState === "load-error",
     refetch: vi.fn(),
   }),
-  useMutation: () => ({ mutateAsync: vi.fn() }),
+  useMutation: () => ({ mutateAsync: fixture.claimMutateAsync, isPending: false }),
 }));
 vi.mock("@tanstack/react-form", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@tanstack/react-form")>();
@@ -63,11 +72,22 @@ vi.mock("@/lib/document-identity", () => ({
 }));
 vi.mock("@/lib/route-session", () => ({ resolveRouteSession: vi.fn() }));
 vi.mock("@cockpit-chess/ui/components/sileo", () => ({
-  toast: { error: vi.fn(), success: vi.fn() },
+  toast: { error: fixture.toastError, success: fixture.toastSuccess },
 }));
 vi.mock("@/utils/friendly-error", () => ({
   friendly: () => "Generic error",
   isRateLimit: () => false,
+  // Mirror the real predicate's accepted shapes (top-level or data.code) so the
+  // page's setup branches are exercised against their actual protocol codes.
+  isErrorCode: (error: unknown, ...codes: string[]) => {
+    if (!error || typeof error !== "object") return false;
+    const e = error as { code?: unknown; data?: unknown };
+    const dataCode =
+      e.data && typeof e.data === "object" && "code" in e.data
+        ? String((e.data as { code: unknown }).code)
+        : undefined;
+    return codes.some((code) => e.code === code || dataCode === code);
+  },
 }));
 // Capture the shared retry control's callback to exercise the exact page action
 // without adding a browser/DOM dependency. Its message still renders in the DOM.
@@ -263,6 +283,13 @@ function inputs(node: FakeNode): FakeElement[] {
   ];
 }
 
+function links(node: FakeNode): FakeElement[] {
+  return [
+    ...(node instanceof FakeElement && node.localName === "a" ? [node] : []),
+    ...node.childNodes.flatMap(links),
+  ];
+}
+
 describe.each([
   ["en-US", enAuth],
   ["es-MX", esAuth],
@@ -272,8 +299,16 @@ describe.each([
   beforeEach(async () => {
     fixture.lang = lang;
     fixture.configState = "success";
-    fixture.search = { token: "reset-token", error: undefined };
+    fixture.search = {
+      token: "reset-token",
+      error: undefined,
+      invite: undefined,
+      setup: undefined,
+    };
     fixture.resetPassword.mockReset();
+    fixture.claimMutateAsync.mockReset();
+    fixture.toastError.mockReset();
+    fixture.toastSuccess.mockReset();
     fixture.navigate.mockReset();
     fixture.formApis.clear();
     fixture.retry = undefined;
@@ -374,5 +409,110 @@ describe.each([
     expect(inputs(container)).toEqual(originalInputs);
     expect(inputs(container)[0]?.value).toBe("typed-password-12345");
     expect(fixture.markAnonymousOnlyRoute).toHaveBeenCalled();
+  });
+});
+
+describe.each([
+  ["en-US", enAuth],
+  ["es-MX", esAuth],
+])("first-admin setup link in %s", (lang, messages) => {
+  let root: Root;
+  let container: FakeElement;
+  beforeEach(async () => {
+    fixture.lang = lang;
+    fixture.configState = "success";
+    // `?setup=1`: the SETUP_KEY first-admin link (claimFirstAdmin), with the
+    // same "set your password" form as an invite.
+    fixture.search = { token: "setup-token", error: undefined, invite: undefined, setup: 1 };
+    fixture.resetPassword.mockReset();
+    fixture.claimMutateAsync.mockReset();
+    fixture.toastError.mockReset();
+    fixture.toastSuccess.mockReset();
+    fixture.navigate.mockReset();
+    fixture.formApis.clear();
+    fixture.retry = undefined;
+    const doc = new FakeDocument();
+    const classes = {
+      Node: FakeNode,
+      Element: FakeElement,
+      HTMLElement: FakeElement,
+      HTMLIFrameElement: class {},
+    };
+    const win = { ...classes, document: doc, addEventListener() {}, removeEventListener() {} };
+    doc.defaultView = win;
+    vi.stubGlobal("window", win);
+    vi.stubGlobal("document", doc);
+    for (const [name, value] of Object.entries(classes)) vi.stubGlobal(name, value);
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    container = doc.body.appendChild(doc.createElement("div"));
+    root = createRoot(container as unknown as Element);
+    await i18n.changeLanguage(lang);
+    await act(async () =>
+      root.render(
+        <I18nextProvider i18n={i18n}>
+          <Page />
+        </I18nextProvider>,
+      ),
+    );
+  });
+  afterEach(() => {
+    act(() => root.unmount());
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+  async function typeAndSubmit() {
+    const [form] = [...fixture.formApis];
+    if (!form) throw new Error("form missing");
+    await act(async () => {
+      form.setFieldValue("newPassword", "new-password-12345");
+      form.setFieldValue("confirmPassword", "new-password-12345");
+    });
+    await act(async () => {
+      await form.handleSubmit();
+    });
+  }
+
+  it("replaces the form with recovery instructions when the address is taken (SETUP_EMAIL_TAKEN)", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    fixture.claimMutateAsync.mockRejectedValue(
+      Object.assign(new Error("taken"), { code: "SETUP_EMAIL_TAKEN", status: 409 }),
+    );
+    await typeAndSubmit();
+    expect(fixture.claimMutateAsync).toHaveBeenCalledOnce();
+    expect(container.textContent).toContain(messages.resetPassword.setup.emailTakenTitle);
+    expect(container.textContent).toContain(messages.resetPassword.setup.emailTakenDescription);
+    expect(container.textContent).toContain("pnpm deploy:generate-admin");
+    expect(container.textContent).toContain(messages.forgotPassword.backToLogin);
+    expect(container.textContent).not.toContain(messages.resetPassword.setup.title);
+    expect(container.textContent).not.toContain(messages.resetPassword.setup.invalidTitle);
+    expect(inputs(container)).toHaveLength(0);
+    expect(links(container).map((link) => link.getAttribute("data-to"))).toEqual(["/$lang/login"]);
+    expect(fixture.toastError).toHaveBeenCalledWith(messages.resetPassword.setup.emailTakenTitle);
+    expect(fixture.toastError).toHaveBeenCalledTimes(1);
+    expect(fixture.toastSuccess).not.toHaveBeenCalled();
+    expect(fixture.navigate).not.toHaveBeenCalled();
+  });
+
+  it("replaces the form with invalid-link copy when a dead link (SETUP_LINK_INVALID) is refused", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    fixture.claimMutateAsync.mockRejectedValue(
+      Object.assign(new Error("expired"), { code: "SETUP_LINK_INVALID", status: 400 }),
+    );
+    await typeAndSubmit();
+    expect(container.textContent).toContain(messages.resetPassword.setup.invalidTitle);
+    expect(container.textContent).toContain(messages.resetPassword.setup.invalidDescription);
+    expect(container.textContent).not.toContain(messages.resetPassword.setup.emailTakenTitle);
+    expect(inputs(container)).toHaveLength(0);
+    expect(links(container).map((link) => link.getAttribute("data-to"))).toEqual(["/$lang/login"]);
+    expect(fixture.toastError).toHaveBeenCalledWith(messages.resetPassword.setup.invalidTitle);
+    expect(fixture.navigate).not.toHaveBeenCalled();
+  });
+
+  it("navigates to sign-in after the password is set", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    fixture.claimMutateAsync.mockResolvedValue({ kind: "claimed" });
+    await typeAndSubmit();
+    expect(fixture.toastSuccess).toHaveBeenCalledWith(messages.resetPassword.setup.success);
+    expect(fixture.navigate).toHaveBeenCalledOnce();
   });
 });

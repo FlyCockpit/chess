@@ -1,3 +1,4 @@
+import { env } from "@cockpit-chess/env/web";
 import { cn } from "@cockpit-chess/ui/lib/utils";
 import { useQueryClient } from "@tanstack/react-query";
 import { ReactQueryDevtools } from "@tanstack/react-query-devtools";
@@ -69,7 +70,7 @@ function AppShellLayout() {
           <Outlet />
         </PullToRefresh>
       </AppShellFrame>
-      {import.meta.env.DEV && (
+      {import.meta.env.DEV && env.VITE_DEVTOOLS === "1" && (
         <>
           <TanStackRouterDevtools position="bottom-left" />
           <ReactQueryDevtools position="bottom" buttonPosition="bottom-right" />
