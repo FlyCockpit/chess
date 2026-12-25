@@ -9,7 +9,7 @@ DO $cockpit_chess$ BEGIN PERFORM set_config('cockpit_chess.history', coalesce(to
 CREATE INDEX "session_impersonatedBy_idx" ON "session"("impersonatedBy");
 
 -- CreateIndex
-CREATE INDEX "verification_value_idx" ON "verification"("value");
+CREATE INDEX "verification_value_idx" ON "verification" USING HASH ("value");
 
 -- cockpit-chess:commit-marker (lets the runner prove this transaction committed; keep it last)
 DO $cockpit_chess$ DECLARE history text := current_setting('cockpit_chess.history', true); BEGIN IF history <> '' THEN EXECUTE format('UPDATE %s SET "logs" = %L WHERE "id" = (SELECT "id" FROM %s WHERE "finished_at" IS NULL AND "rolled_back_at" IS NULL ORDER BY "started_at" DESC LIMIT 1)', history::oid::regclass, 'cockpit-chess:committed', history::oid::regclass); END IF; END $cockpit_chess$;

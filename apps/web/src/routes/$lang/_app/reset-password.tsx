@@ -71,10 +71,11 @@ function ResetPasswordPage() {
   } = useQuery(orpc.appConfig.queryOptions());
   const { t } = useTranslation(["auth", "common"]);
   // Better-Auth redirects here with `?error=INVALID_TOKEN` for a bad token; a
-  // token that validates on request but is rejected at reset time flips this.
-  const [tokenRejected, setTokenRejected] = useState(false);
+  // token that validates on request but is rejected at reset time (or a setup
+  // link whose fixed email is already taken) flips this to a terminal state.
+  const [rejectionState, setRejectionState] = useState<"invalid" | "emailTaken" | null>(null);
 
-  const isInvalid = !token || !!error || tokenRejected;
+  const isEmailTaken = Boolean(token) && !error && rejectionState === "emailTaken";
 
   return (
     <AuthConfigGate
@@ -83,12 +84,20 @@ function ResetPasswordPage() {
       onRetry={() => refetchConfig()}
       fields={2}
     >
-      {isInvalid ? (
+      {!token || error || rejectionState ? (
         isSetup ? (
           // A setup link is re-issued from the deploy, not by email.
           <AuthCard
-            title={t("auth:resetPassword.setup.invalidTitle")}
-            description={t("auth:resetPassword.setup.invalidDescription")}
+            title={
+              isEmailTaken
+                ? t("auth:resetPassword.setup.emailTakenTitle")
+                : t("auth:resetPassword.setup.invalidTitle")
+            }
+            description={
+              isEmailTaken
+                ? t("auth:resetPassword.setup.emailTakenDescription")
+                : t("auth:resetPassword.setup.invalidDescription")
+            }
           >
             <Link
               to="/$lang/login"
@@ -144,7 +153,7 @@ function ResetPasswordPage() {
             token={token}
             isSetup={isSetup}
             isInvite={isInvite}
-            onTokenRejected={() => setTokenRejected(true)}
+            onRejected={setRejectionState}
           />
         </AuthCard>
       )}
@@ -152,11 +161,7 @@ function ResetPasswordPage() {
   );
 }
 
-/**
- * `setup.claimFirstAdmin` refused the link itself (expired, replaced, used).
- * The address being taken is NOT a dead link — the link stays live so the
- * operator can fix the address — see SETUP_EMAIL_TAKEN below.
- */
+/** `setup.claimFirstAdmin` refused the link itself (expired, replaced, used). */
 function isSetupLinkInvalid(error: unknown): boolean {
   return isErrorCode(error, "SETUP_LINK_INVALID");
 }
@@ -166,19 +171,19 @@ function ResetPasswordForm({
   token,
   isSetup,
   isInvite,
-  onTokenRejected,
+  onRejected,
 }: {
   lang: string;
   token: string;
   isSetup: boolean;
   isInvite: boolean;
-  onTokenRejected: () => void;
+  onRejected: (reason: "invalid" | "emailTaken") => void;
 }) {
   const navigate = useNavigate();
   const { t } = useTranslation(["auth", "validation"]);
   const [retryable, setRetryable] = useState(false);
-  // Errors are toasted below (a dead link also swaps in the invalid-link card),
-  // so the global mutation toast would only repeat them.
+  // Errors are toasted below (a terminal setup error also swaps in a recovery
+  // card), so the global mutation toast would only repeat them.
   const claimSetupLink = useMutation(
     orpc.setup.claimFirstAdmin.mutationOptions({ meta: { skipGlobalErrorToast: true } }),
   );
@@ -193,16 +198,17 @@ function ResetPasswordForm({
       if (isSetupLinkInvalid(err)) {
         // Setup links are re-issued from the deploy, never "requested": match the card.
         toast.error(t("auth:resetPassword.setup.invalidTitle"));
-        onTokenRejected();
+        onRejected("invalid");
         return false;
       }
       if (isErrorCode(err, "SETUP_EMAIL_TAKEN")) {
         // The claim answered 409 SETUP_EMAIL_TAKEN (routers/setup.ts): the
-        // SETUP_KEY link is fine, only the address is now taken. The link
-        // stays live — a re-issued link is printed from the deploy, not
-        // requested — so the form stays up with the same token and only a
-        // toast explains the conflict.
-        toast.error(t("auth:resetPassword.setup.emailTaken"));
+        // email is fixed in the bootstrap token and cannot be edited on this
+        // password-only form, so retrying only wastes the claim budget. Swap
+        // the form out for instructions to re-run `pnpm deploy:generate-admin`
+        // with an unused email.
+        toast.error(t("auth:resetPassword.setup.emailTakenTitle"));
+        onRejected("emailTaken");
         return false;
       }
       toast.error(friendly(err));
@@ -240,7 +246,7 @@ function ResetPasswordForm({
         // so the user can retry with the same, still-valid link.
         if (result.error.code === "INVALID_TOKEN") {
           toast.error(t("auth:resetPassword.failed"));
-          onTokenRejected();
+          onRejected("invalid");
           return;
         }
         toast.error(friendly(result.error));

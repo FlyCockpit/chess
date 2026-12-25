@@ -119,7 +119,10 @@ model Verification {
   @@index([identifier])
   // Backs the password-sign-in-fence and reset-link cleanups that select
   // verification rows by `value` (the user id they fence) alongside identifier.
-  @@index([value])
+  // Hash rather than B-tree because Better-Auth stores database-backed OAuth
+  // state JSON in `value`, which can exceed PostgreSQL's ~2704-byte B-tree
+  // index entry limit; lookups on `value` are equality checks.
+  @@index([value], type: Hash)
   @@index([expiresAt])
   @@map("verification")
 }

@@ -40,7 +40,7 @@ vi.mock("@tanstack/react-router", async (importOriginal) => ({
   }),
   redirect: (options: unknown) => ({ redirect: options }),
   useNavigate: () => fixture.navigate,
-  Link: ({ children }: { children: ReactNode }) => <a>{children}</a>,
+  Link: ({ children, to }: { children: ReactNode; to?: string }) => <a data-to={to}>{children}</a>,
 }));
 vi.mock("@tanstack/react-query", () => ({
   useQuery: () => ({
@@ -283,6 +283,13 @@ function inputs(node: FakeNode): FakeElement[] {
   ];
 }
 
+function links(node: FakeNode): FakeElement[] {
+  return [
+    ...(node instanceof FakeElement && node.localName === "a" ? [node] : []),
+    ...node.childNodes.flatMap(links),
+  ];
+}
+
 describe.each([
   ["en-US", enAuth],
   ["es-MX", esAuth],
@@ -465,33 +472,38 @@ describe.each([
     });
   }
 
-  it("keeps the live link up when the address is taken (SETUP_EMAIL_TAKEN), explaining the conflict", async () => {
+  it("replaces the form with recovery instructions when the address is taken (SETUP_EMAIL_TAKEN)", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     fixture.claimMutateAsync.mockRejectedValue(
       Object.assign(new Error("taken"), { code: "SETUP_EMAIL_TAKEN", status: 409 }),
     );
     await typeAndSubmit();
     expect(fixture.claimMutateAsync).toHaveBeenCalledOnce();
-    expect(container.textContent).toContain(messages.resetPassword.setup.title);
+    expect(container.textContent).toContain(messages.resetPassword.setup.emailTakenTitle);
+    expect(container.textContent).toContain(messages.resetPassword.setup.emailTakenDescription);
+    expect(container.textContent).toContain("pnpm deploy:generate-admin");
+    expect(container.textContent).toContain(messages.forgotPassword.backToLogin);
+    expect(container.textContent).not.toContain(messages.resetPassword.setup.title);
     expect(container.textContent).not.toContain(messages.resetPassword.setup.invalidTitle);
-    expect(inputs(container).map((input) => input.value)).toEqual([
-      "new-password-12345",
-      "new-password-12345",
-    ]);
-    expect(fixture.toastError).toHaveBeenCalledWith(messages.resetPassword.setup.emailTaken);
+    expect(inputs(container)).toHaveLength(0);
+    expect(links(container).map((link) => link.getAttribute("data-to"))).toEqual(["/$lang/login"]);
+    expect(fixture.toastError).toHaveBeenCalledWith(messages.resetPassword.setup.emailTakenTitle);
     expect(fixture.toastError).toHaveBeenCalledTimes(1);
     expect(fixture.toastSuccess).not.toHaveBeenCalled();
     expect(fixture.navigate).not.toHaveBeenCalled();
   });
 
-  it("still ends the flow only when a dead link (SETUP_LINK_INVALID) is refused", async () => {
+  it("replaces the form with invalid-link copy when a dead link (SETUP_LINK_INVALID) is refused", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     fixture.claimMutateAsync.mockRejectedValue(
       Object.assign(new Error("expired"), { code: "SETUP_LINK_INVALID", status: 400 }),
     );
     await typeAndSubmit();
     expect(container.textContent).toContain(messages.resetPassword.setup.invalidTitle);
+    expect(container.textContent).toContain(messages.resetPassword.setup.invalidDescription);
+    expect(container.textContent).not.toContain(messages.resetPassword.setup.emailTakenTitle);
     expect(inputs(container)).toHaveLength(0);
+    expect(links(container).map((link) => link.getAttribute("data-to"))).toEqual(["/$lang/login"]);
     expect(fixture.toastError).toHaveBeenCalledWith(messages.resetPassword.setup.invalidTitle);
     expect(fixture.navigate).not.toHaveBeenCalled();
   });
