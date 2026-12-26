@@ -127,11 +127,7 @@ const fixture = vi.hoisted(() => {
       if (key?.startsWith("password-write:")) await lockBarrier?.(key);
       return 1;
     },
-    $queryRaw: async (strings?: TemplateStringsArray) => {
-      const now = new Date();
-      if (strings?.join("?").includes("AS now")) return [{ now }];
-      return [{ locked: true, acquiredAt: now }];
-    },
+    $queryRaw: async () => [{ locked: true }],
     $transaction: vi.fn(),
   };
   client.$transaction.mockImplementation(async (work: unknown) => {

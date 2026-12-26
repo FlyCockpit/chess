@@ -2,11 +2,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const db = vi.hoisted(() => ({
   locks: new Set<string>(),
-  verification: { findFirst: vi.fn() },
+  verification: { findFirst: vi.fn(), findMany: vi.fn() },
   user: { findUnique: vi.fn() },
   sessionFindFirst: vi.fn(),
-  queryRaw: vi.fn(),
-  now: () => new Date(),
+  executeRaw: vi.fn(),
   $transaction: vi.fn(),
 }));
 
@@ -25,9 +24,9 @@ vi.mock("@cockpit-chess/env/shared", () => ({ env: { DATABASE_POOL_MAX: 3 } }));
 const { withCliCredentialLockSlot } = await import("./device-redemption-lock");
 const { releaseSlots, tryAcquireSlots } = await import("./lock-slots");
 const {
-  passwordWriteLockAcquiredAt,
   passwordWriteLockHeld,
   passwordWriteLockKey,
+  passwordWritePreExistingResetLinkIds,
   withPasswordWriteLock,
 } = await import("./password-write-lock");
 
@@ -43,22 +42,29 @@ const post = (path: string, body: unknown, query = "") =>
 beforeEach(() => {
   vi.clearAllMocks();
   db.locks.clear();
-  db.now = () => new Date();
   db.user.findUnique.mockResolvedValue({ deletionRequestedAt: null });
+  db.verification.findMany.mockResolvedValue([]);
   db.$transaction.mockImplementation(async (work: (tx: unknown) => Promise<unknown>) => {
     const held: string[] = [];
     try {
       return await work({
-        $queryRaw: async (strings: TemplateStringsArray, key: string) => {
-          db.queryRaw(strings, key);
-          const acquiredAt = db.now();
-          if (held.includes(key)) return [{ locked: true, acquiredAt }]; // re-entrant
-          if (db.locks.has(key)) return [{ locked: false, acquiredAt }];
+        $executeRaw: async (strings: TemplateStringsArray, key: string) => {
+          db.executeRaw(strings, key);
+          if (!held.includes(key)) {
+            db.locks.add(key);
+            held.push(key);
+          }
+          return 1;
+        },
+        $queryRaw: async (_strings: TemplateStringsArray, key: string) => {
+          if (held.includes(key)) return [{ locked: true }]; // re-entrant
+          if (db.locks.has(key)) return [{ locked: false }];
           db.locks.add(key);
           held.push(key);
-          return [{ locked: true, acquiredAt }];
+          return [{ locked: true }];
         },
         session: { findFirst: db.sessionFindFirst },
+        verification: { findMany: db.verification.findMany },
       });
     } finally {
       for (const key of held) db.locks.delete(key);
@@ -170,90 +176,158 @@ describe("withPasswordWriteLock", () => {
     expect(db.$transaction).not.toHaveBeenCalled();
   });
 
-  it("reports PostgreSQL's lock-acquisition timestamp inside the write and after it lapsed", async () => {
-    // Deliberately skewed away from the app server's Date.now() to prove the
-    // fence comes from PostgreSQL's clock, not the local Node process.
-    const dbInstant = new Date("2026-12-20T12:34:56.789Z");
-    db.now = () => dbInstant;
-    let inside: Date | undefined;
-    let lapsed: Date | undefined;
+  it("snapshots pre-existing reset-link ids under set-password-link on /change-password, releases the setup lock before running, and keeps the snapshot after lapse", async () => {
+    db.sessionFindFirst.mockResolvedValue({ id: "s1" });
+    db.verification.findMany.mockResolvedValueOnce([{ id: "v1" }, { id: "v2" }]);
+    let inside: readonly string[] | undefined;
+    let lapsed: readonly string[] | undefined;
+    let setupLockHeldInHandler = true;
     await withPasswordWriteLock(
-      "/admin/set-user-password",
-      post("/admin/set-user-password", { userId: "u1" }),
+      "/change-password",
+      post("/change-password", {}),
       async () => {
-        inside = passwordWriteLockAcquiredAt();
-        expect(inside).toEqual(dbInstant);
-        // Still the lock instant once the held flag has lapsed (26 s later on
-        // the monotonic clock): the store lives for the whole write, and the
-        // lock really was held at that instant.
+        setupLockHeldInHandler = db.locks.has("set-password-link:u1");
+        inside = passwordWritePreExistingResetLinkIds();
+        expect(inside).toEqual(["v1", "v2"]);
+        // Mutating a returned copy must not corrupt the stored snapshot.
+        (inside as string[]).push("v-mutated");
+        expect(passwordWritePreExistingResetLinkIds()).toEqual(["v1", "v2"]);
+        // Still the exact snapshot once the held flag has lapsed (26 s later on
+        // the monotonic clock).
         const monotonic = performance.now();
         const spy = vi.spyOn(performance, "now").mockImplementation(() => monotonic + 26_000);
         try {
           expect(passwordWriteLockHeld()).toBe(false);
-          lapsed = passwordWriteLockAcquiredAt();
-          expect(lapsed).toEqual(dbInstant);
+          lapsed = passwordWritePreExistingResetLinkIds();
+          expect(lapsed).toEqual(["v1", "v2"]);
         } finally {
           spy.mockRestore();
         }
         return ok();
       },
+      { getSession: async () => ({ user: { id: "u1" }, session: { id: "s1" } }) },
+    );
+    expect(setupLockHeldInHandler).toBe(false);
+    expect(lapsed).toEqual(["v1", "v2"]);
+    expect(db.executeRaw).toHaveBeenCalledTimes(1);
+    const [lockSql, lockKey] = db.executeRaw.mock.calls[0] as [TemplateStringsArray, string];
+    expect(lockSql.join("?")).toBe("SELECT pg_advisory_xact_lock(hashtext(?))");
+    expect(lockKey).toBe("set-password-link:u1");
+    expect(db.verification.findMany).toHaveBeenCalledWith({
+      where: { value: "u1", identifier: { startsWith: "reset-password:" } },
+      select: { id: true },
+    });
+    // Non-change password writes do not take a reset-link snapshot.
+    await withPasswordWriteLock(
+      "/admin/set-user-password",
+      post("/admin/set-user-password", { userId: "u1" }),
+      async () => {
+        expect(passwordWritePreExistingResetLinkIds()).toBeUndefined();
+        return ok();
+      },
       { getSession: noSession },
     );
-    expect(inside).toEqual(dbInstant);
-    expect(lapsed).toEqual(dbInstant);
-    const [sql] = db.queryRaw.mock.calls[0] as [TemplateStringsArray];
-    expect(sql.join("?").replace(/\s+/g, " ").trim()).toBe(
-      `SELECT pg_try_advisory_xact_lock(hashtext(?)) AS locked, date_trunc('milliseconds', clock_timestamp()) AS "acquiredAt"`,
-    );
-    // Outside any lock: nothing to fence with.
-    expect(passwordWriteLockAcquiredAt()).toBeUndefined();
+    expect(db.executeRaw).toHaveBeenCalledTimes(1);
+    // Outside any lock: no snapshot.
+    expect(passwordWritePreExistingResetLinkIds()).toBeUndefined();
   });
 
-  it("captures acquiredAt at advisory-lock acquisition, before a delayed session lookup", async () => {
-    const atLock = new Date("2026-12-26T08:00:00.100Z");
-    const afterLookup = new Date("2026-12-26T08:00:05.900Z");
-    let currentDbTime = atLock;
-    db.now = () => currentDbTime;
+  it("snapshots before a delayed session lookup so links minted during the lookup (even in the same millisecond) are excluded", async () => {
+    const sameMs = new Date("2026-12-26T08:00:00.100Z");
+    const rows = [
+      { id: "v-before", value: "u1", identifier: "reset-password:old", createdAt: sameMs },
+    ];
+    db.verification.findMany.mockImplementation(async () => rows.map(({ id }) => ({ id })));
     db.sessionFindFirst.mockImplementationOnce(async () => {
-      // Simulate a stalled session lookup during which both DB and app clocks
-      // advance (e.g. forgot-password minting a link in the interval).
+      // Simulate a stalled session lookup during which a new reset link is
+      // minted in the exact same millisecond after the snapshot already ran.
       await new Promise((resolve) => setTimeout(resolve, 40));
-      currentDbTime = afterLookup;
+      rows.push({
+        id: "v-during-lookup",
+        value: "u1",
+        identifier: "reset-password:fresh",
+        createdAt: sameMs,
+      });
       return { id: "s1" };
     });
 
-    let seenCutoff: Date | undefined;
+    let seenIds: readonly string[] | undefined;
     const res = await withPasswordWriteLock(
       "/change-password",
       post("/change-password", {}),
       async () => {
-        seenCutoff = passwordWriteLockAcquiredAt();
+        seenIds = passwordWritePreExistingResetLinkIds();
         return ok();
       },
       { getSession: async () => ({ user: { id: "u1" }, session: { id: "s1" } }) },
     );
     expect(res.status).toBe(200);
-    expect(seenCutoff).toEqual(atLock);
-    expect(seenCutoff).not.toEqual(afterLookup);
+    expect(seenIds).toEqual(["v-before"]);
+    expect(seenIds).not.toContain("v-during-lookup");
+    expect(db.verification.findMany.mock.invocationCallOrder[0]).toBeLessThan(
+      db.sessionFindFirst.mock.invocationCallOrder[0]!,
+    );
   });
 
-  it("fails closed when the advisory-lock query omits a valid database timestamp", async () => {
-    db.$transaction.mockImplementationOnce(async (work: (tx: unknown) => Promise<unknown>) =>
-      work({
-        $queryRaw: async () => [{ locked: true }],
-        session: { findFirst: db.sessionFindFirst },
-      }),
+  it("drains an in-flight set-password-link insert before snapshotting, then excludes same-millisecond post-snapshot mints", async () => {
+    const sameMs = new Date("2026-12-26T08:00:00.100Z");
+    const rows: { id: string; createdAt: Date }[] = [];
+    let releaseInFlight!: () => void;
+    const inFlight = new Promise<void>((resolve) => {
+      releaseInFlight = resolve;
+    });
+    const blockingLocks = new Map<string, Promise<void>>();
+    blockingLocks.set("set-password-link:u1", inFlight);
+
+    db.sessionFindFirst.mockResolvedValue({ id: "s1" });
+    db.$transaction.mockImplementation(async (work: (tx: unknown) => Promise<unknown>) => {
+      const held: string[] = [];
+      try {
+        return await work({
+          $executeRaw: async (_strings: TemplateStringsArray, key: string) => {
+            while (blockingLocks.has(key) && !held.includes(key)) {
+              await blockingLocks.get(key);
+            }
+            if (!held.includes(key)) held.push(key);
+            return 1;
+          },
+          $queryRaw: async (_strings: TemplateStringsArray, key: string) => {
+            if (held.includes(key)) return [{ locked: true }];
+            if (db.locks.has(key)) return [{ locked: false }];
+            db.locks.add(key);
+            held.push(key);
+            return [{ locked: true }];
+          },
+          session: { findFirst: db.sessionFindFirst },
+          verification: { findMany: async () => rows.map(({ id }) => ({ id })) },
+        });
+      } finally {
+        for (const key of held) db.locks.delete(key);
+      }
+    });
+
+    let seenIds: readonly string[] | undefined;
+    const changing = withPasswordWriteLock(
+      "/change-password",
+      post("/change-password", {}),
+      async () => {
+        // Post-snapshot mint in the exact same millisecond.
+        rows.push({ id: "v-after-same-ms", createdAt: sameMs });
+        seenIds = passwordWritePreExistingResetLinkIds();
+        return ok();
+      },
+      { getSession: async () => ({ user: { id: "u1" }, session: { id: "s1" } }) },
     );
-    const run = vi.fn(async () => ok());
-    await expect(
-      withPasswordWriteLock(
-        "/admin/set-user-password",
-        post("/admin/set-user-password", { userId: "u1" }),
-        run,
-        { getSession: noSession },
-      ),
-    ).rejects.toThrow(/valid timestamp/);
-    expect(run).not.toHaveBeenCalled();
+
+    // Commit the in-flight pre-lock insert and release set-password-link:u1.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    rows.push({ id: "v-inflight-same-ms", createdAt: sameMs });
+    blockingLocks.delete("set-password-link:u1");
+    releaseInFlight();
+
+    expect((await changing).status).toBe(200);
+    expect(seenIds).toEqual(["v-inflight-same-ms"]);
+    expect(seenIds).not.toContain("v-after-same-ms");
   });
 
   it("re-checks a change's session inside the lock and answers 401 without running when it is gone", async () => {
@@ -369,7 +443,7 @@ describe("withPasswordWriteLock", () => {
         const result = await work({
           $queryRaw: async () => {
             if (state.closed) throw new Error("Transaction already closed");
-            return [{ locked: true, acquiredAt: db.now() }];
+            return [{ locked: true }];
           },
           session: { findFirst: db.sessionFindFirst },
         });

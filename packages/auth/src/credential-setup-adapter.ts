@@ -18,7 +18,6 @@ import {
   deleteResetLinks,
   lockSetPasswordLinks,
   RESET_PASSWORD_IDENTIFIER_PREFIX,
-  readDatabaseNow,
 } from "./set-password-link-lock.js";
 import { clearPendingInvitePassword } from "./sso-invite-activation.js";
 import {
@@ -77,7 +76,7 @@ export function createCredentialSetupAdapter(database = prisma) {
       /** Current non-FK auth proofs must share deletion's owner fence. */
       const createVerification = async <T>(
         data: Record<string, unknown>,
-        write: (adapter: Adapter, createdAt?: Date) => Promise<T>,
+        write: (adapter: Adapter) => Promise<T>,
       ): Promise<T> => {
         const { identifier, value } = data;
         if (typeof identifier !== "string" || typeof value !== "string")
@@ -174,8 +173,7 @@ export function createCredentialSetupAdapter(database = prisma) {
             throw new APIError("UNAUTHORIZED");
           }
           if ((await resolveOwner()) !== owner) throw new APIError("UNAUTHORIZED");
-          const createdAt = isResetPassword ? await readDatabaseNow(client) : undefined;
-          return write(writer, createdAt);
+          return write(writer);
         };
         if (tx) return insert(tx, inner);
         return withLockSlot(() =>
@@ -364,12 +362,7 @@ export function createCredentialSetupAdapter(database = prisma) {
           forceAllowId?: boolean;
         }): Promise<R> => {
           if (args.model.toLowerCase() === "verification")
-            return createVerification(args.data, (writer, createdAt) => {
-              if (!createdAt) return writer.create<T, R>(args);
-              const data = { ...args.data };
-              Reflect.set(data, "createdAt", createdAt);
-              return writer.create<T, R>({ ...args, data });
-            });
+            return createVerification(args.data, (writer) => writer.create<T, R>(args));
           if (args.model.toLowerCase() === "session" && args.data.impersonatedBy) {
             if (tx) throw new Error("Impersonation cannot nest inside a reset transaction");
             const binding = Object.getOwnPropertyDescriptor(args.data, impersonationSessionBinding)

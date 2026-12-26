@@ -286,18 +286,20 @@ export async function revokeCredentialsAfterPasswordReset(
  * precedence: the cleanup always runs, and the credential batch's error (if
  * any) is the one rethrown.
  *
- * `createdAtLte` fences the deletion at the instant the request's password
- * write lock was acquired (password-write-lock.ts): any reset link minted
- * after that instant was minted while the lock was held — by an admin invite
- * resend or a forgot-password mail against the OLD password — and is not a
- * stale credential this change should revoke.
+ * `resetLinkIds` fences the deletion to the exact pre-acquisition snapshot
+ * captured when the request's password-write lock was taken
+ * (password-write-lock.ts): any reset link minted after that snapshot is
+ * excluded — even in the same millisecond — and is not revoked. When
+ * `resetLinkIds` is an empty array, no pre-acquisition links existed so the
+ * cleanup transaction is skipped; when `undefined` (direct call without a
+ * lock snapshot), every reset link of the user is deleted.
  */
 export async function revokeCredentialsAfterPasswordChange(
   { userId, revokeOtherSessions, keepSessionToken }: PasswordChangeRevocationTarget,
   {
     sleep = defaultSleep,
-    createdAtLte,
-  }: { sleep?: (ms: number) => Promise<void>; createdAtLte?: Date } = {},
+    resetLinkIds,
+  }: { sleep?: (ms: number) => Promise<void>; resetLinkIds?: readonly string[] } = {},
 ): Promise<void> {
   let credentialFailure: { error: unknown } | undefined;
   if (revokeOtherSessions) {
@@ -320,22 +322,23 @@ export async function revokeCredentialsAfterPasswordChange(
       credentialFailure = { error };
     }
   }
-  // Keep cleanup and its retry budget independent of the credential batch.
-  // Rebuild both the lock and deletion promises on every attempt; the fence is
-  // captured once, up front, so every attempt (and a caller without an
-  // explicit one) sees the same instant.
-  const fence = createdAtLte ?? new Date();
-  try {
-    await runRevocation(
-      "password-change link cleanup",
-      userId,
-      () => [lockSetPasswordLinks(userId), deleteResetLinks(userId, prisma, fence)],
-      sleep,
-      "other password-reset links may still be live. Invalidate them by hand.",
-    );
-  } catch (error) {
-    // Cleanup logs its own exhaustion; never replace the original failure.
-    if (!credentialFailure) throw error;
+  // When an exact pre-lock snapshot found zero reset links, skip the cleanup
+  // transaction so any link minted after lock acquisition stays untouched.
+  // Otherwise keep cleanup and its retry budget independent of the credential
+  // batch, rebuilding both the lock and deletion promises on every attempt.
+  if (resetLinkIds === undefined || resetLinkIds.length > 0) {
+    try {
+      await runRevocation(
+        "password-change link cleanup",
+        userId,
+        () => [lockSetPasswordLinks(userId), deleteResetLinks(userId, prisma, resetLinkIds)],
+        sleep,
+        "other password-reset links may still be live. Invalidate them by hand.",
+      );
+    } catch (error) {
+      // Cleanup logs its own exhaustion; never replace the original failure.
+      if (!credentialFailure) throw error;
+    }
   }
   if (credentialFailure) throw credentialFailure.error;
 }

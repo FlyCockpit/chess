@@ -27,34 +27,6 @@ export function setPasswordLinkLockKey(userId: string): string {
 export const RESET_PASSWORD_IDENTIFIER_PREFIX = "reset-password:";
 
 /**
- * Normalizes a PostgreSQL `timestamptz` cell returned by `$queryRaw` into a
- * valid UTC `Date` (millisecond precision). Fails closed when the driver
- * returns nothing or an unparseable value so a fence or mint never silently
- * falls back to an app server's local clock.
- */
-export function parseDatabaseTimestamp(value: unknown): Date {
-  const parsed = value instanceof Date ? value : typeof value === "string" ? new Date(value) : null;
-  if (!parsed || Number.isNaN(parsed.getTime())) {
-    throw new Error("Database clock query did not return a valid timestamp");
-  }
-  return parsed;
-}
-
-/**
- * Reads PostgreSQL's current wall clock truncated to millisecond precision
- * (matching `TIMESTAMP(3)` columns such as `Verification.createdAt`). Using
- * one authoritative DB clock for both reset-link `createdAt` stamps and
- * password-write fence cutoffs avoids cross-replica and app-vs-DB clock skew.
- */
-export async function readDatabaseNow(
-  db: Pick<Prisma.TransactionClient, "$queryRaw"> = prisma,
-): Promise<Date> {
-  const [row] = await db.$queryRaw<{ now: Date }[]>`
-    SELECT date_trunc('milliseconds', clock_timestamp()) AS now`;
-  return parseDatabaseTimestamp(row?.now);
-}
-
-/**
  * The lock statement: for a batch `prisma.$transaction` (the default client),
  * or inside an interactive transaction (pass its `tx`). A transaction that
  * takes it runs in a lock slot (lock-slots.ts).
@@ -67,21 +39,43 @@ export function lockSetPasswordLinks(
 }
 
 /**
- * Every reset link of the user, spent or not — or, with `createdAtLte`, every
- * one created no later than that instant (a fence: links minted after it are
- * the cleanup's own companions, not stale credentials). Run under
- * {@link lockSetPasswordLinks}.
+ * Captures the exact ids of every `reset-password:` verification row for
+ * `userId` committed before this point, serialized under
+ * {@link lockSetPasswordLinks} so any in-flight mint commits before the read
+ * and any later mint waits until after (and is therefore excluded, even in the
+ * exact same millisecond).
+ */
+export async function snapshotResetLinkIds(
+  userId: string,
+  db: Pick<Prisma.TransactionClient, "$executeRaw" | "verification">,
+): Promise<readonly string[]> {
+  await lockSetPasswordLinks(userId, db);
+  const rows = await db.verification.findMany({
+    where: {
+      value: userId,
+      identifier: { startsWith: RESET_PASSWORD_IDENTIFIER_PREFIX },
+    },
+    select: { id: true },
+  });
+  return rows.map((row) => row.id);
+}
+
+/**
+ * Every reset link of the user, spent or not — or, with `ids`, only the exact
+ * pre-existing reset-link rows captured in that snapshot (links minted after
+ * the snapshot was taken under {@link lockSetPasswordLinks} survive, even if
+ * created in the same millisecond). Run under {@link lockSetPasswordLinks}.
  */
 export function deleteResetLinks(
   userId: string,
   db: Pick<Prisma.TransactionClient, "verification"> = prisma,
-  createdAtLte?: Date,
+  ids?: readonly string[],
 ) {
   return db.verification.deleteMany({
     where: {
       value: userId,
       identifier: { startsWith: RESET_PASSWORD_IDENTIFIER_PREFIX },
-      ...(createdAtLte ? { createdAt: { lte: createdAtLte } } : {}),
+      ...(ids !== undefined ? { id: { in: [...ids] } } : {}),
     },
   });
 }

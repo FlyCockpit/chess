@@ -13,7 +13,6 @@ const db = vi.hoisted(() => ({
   session: { findFirst: vi.fn(), create: vi.fn() },
   account: { findFirst: vi.fn(), update: vi.fn(), updateMany: vi.fn() },
   $executeRaw: vi.fn(),
-  $queryRaw: vi.fn(),
   $transaction: vi.fn(),
 }));
 vi.mock("@cockpit-chess/db", () => ({ default: db }));
@@ -26,8 +25,6 @@ const { releaseSlots, tryAcquireSlots } = await import("./lock-slots");
 const adapter = createCredentialSetupAdapter()({});
 type Selector = Parameters<typeof adapter.update>[0]["where"][number];
 const user = { id: "InviteA", email: "InviteA@example.test", emailVerified: true };
-
-const dbClockNow = new Date("2026-12-26T08:00:00.456Z");
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -60,7 +57,6 @@ beforeEach(() => {
   db.session.create.mockImplementation(async ({ data }) => ({ id: "impersonation", ...data }));
   db.verification.deleteMany.mockResolvedValue({ count: 0 });
   db.$executeRaw.mockResolvedValue(1);
-  db.$queryRaw.mockResolvedValue([{ now: dbClockNow }]);
   db.$transaction.mockImplementation(async (run: (tx: typeof db) => Promise<unknown>) => run(db));
 });
 
@@ -144,30 +140,20 @@ describe("impersonation session insertion fence", () => {
 });
 
 describe("owned Verification insertion fence", () => {
-  const insert = (identifier: string, value: string, extra?: Record<string, unknown>) =>
+  const insert = (identifier: string, value: string) =>
     adapter.create({
       model: "verification",
-      data: { identifier, value, expiresAt: new Date(Date.now() + 600_000), ...extra },
+      data: { identifier, value, expiresAt: new Date(Date.now() + 600_000) },
     });
 
-  it("serializes reset-password:* inserts under cli-credentials then set-password-link and stamps createdAt from PostgreSQL", async () => {
-    const appClock = new Date("2020-01-01T00:00:00.000Z");
-    await insert("reset-password:token", user.id, { createdAt: appClock });
+  it("serializes reset-password:* inserts under cli-credentials then set-password-link", async () => {
+    await insert("reset-password:token", user.id);
     expect(db.$executeRaw.mock.calls.map((args) => args[1])).toEqual([
       `cli-credentials:${user.id}`,
       `set-password-link:${user.id}`,
     ]);
-    expect(db.$queryRaw).toHaveBeenCalledTimes(1);
-    const [clockSql] = db.$queryRaw.mock.calls[0] as [TemplateStringsArray];
-    expect(clockSql.join("?").replace(/\s+/g, " ").trim()).toBe(
-      "SELECT date_trunc('milliseconds', clock_timestamp()) AS now",
-    );
     expect(db.verification.create).toHaveBeenCalledOnce();
-    expect(db.verification.create.mock.calls[0]?.[0].data.createdAt).toEqual(dbClockNow);
     expect(db.$executeRaw.mock.invocationCallOrder[1]).toBeLessThan(
-      db.$queryRaw.mock.invocationCallOrder[0]!,
-    );
-    expect(db.$queryRaw.mock.invocationCallOrder[0]).toBeLessThan(
       db.verification.create.mock.invocationCallOrder[0]!,
     );
     expect(db.$transaction).toHaveBeenCalledWith(expect.any(Function), {
@@ -184,19 +170,17 @@ describe("owned Verification insertion fence", () => {
       });
       expect(db.$transaction).not.toHaveBeenCalled();
       expect(db.$executeRaw).not.toHaveBeenCalled();
-      expect(db.$queryRaw).not.toHaveBeenCalled();
       expect(db.verification.create).not.toHaveBeenCalled();
     },
   );
 
   it.each(["2fa-challenge", "trust-device-device"])(
-    "inserts non-reset %s under cli-credentials only (no set-password-link lock or DB clock query)",
+    "inserts non-reset %s under cli-credentials only (no set-password-link lock)",
     async (identifier) => {
       await insert(identifier, user.id);
       expect(db.$executeRaw.mock.calls.map((args) => args[1])).toEqual([
         `cli-credentials:${user.id}`,
       ]);
-      expect(db.$queryRaw).not.toHaveBeenCalled();
       expect(db.verification.create).toHaveBeenCalledOnce();
       expect(db.$transaction).toHaveBeenCalledWith(expect.any(Function), {
         isolationLevel: "ReadCommitted",

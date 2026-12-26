@@ -323,19 +323,45 @@ describe("revokeCredentialsAfterPasswordChange", () => {
     expect(db.chessMatch.updateMany).not.toHaveBeenCalled();
   });
 
-  it("fences the link deletion at an injected createdAt", async () => {
-    const fence = new Date(Date.UTC(2024, 0, 1));
+  it("fences the link deletion to an injected pre-existing resetLinkIds snapshot", async () => {
     await revokeCredentialsAfterPasswordChange(
       { userId: "u1", revokeOtherSessions: true, keepSessionToken: "new-token" },
-      { createdAtLte: fence, sleep: async () => {} },
+      { resetLinkIds: ["v1", "v2"], sleep: async () => {} },
     );
     expect(db.verification.deleteMany).toHaveBeenCalledWith({
       where: {
         value: "u1",
         identifier: { startsWith: "reset-password:" },
-        createdAt: { lte: fence },
+        id: { in: ["v1", "v2"] },
       },
     });
+  });
+
+  it("skips the link-cleanup transaction when the pre-existing resetLinkIds snapshot is empty", async () => {
+    await revokeCredentialsAfterPasswordChange(
+      { userId: "u1", revokeOtherSessions: false },
+      { resetLinkIds: [], sleep: async () => {} },
+    );
+    expect(db.$transaction).not.toHaveBeenCalled();
+    expect(db.verification.deleteMany).not.toHaveBeenCalled();
+
+    // With revokeOtherSessions, the credential batch still runs (and its error
+    // still propagates) while link cleanup is skipped.
+    const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+    const credentialError = new Error("credential db down");
+    db.$transaction.mockRejectedValue(credentialError);
+    try {
+      await expect(
+        revokeCredentialsAfterPasswordChange(
+          { userId: "u1", revokeOtherSessions: true, keepSessionToken: "new-token" },
+          { resetLinkIds: [], sleep: async () => {} },
+        ),
+      ).rejects.toBe(credentialError);
+      expect(db.$transaction).toHaveBeenCalledTimes(REVOCATION_ATTEMPTS);
+      expect(db.verification.deleteMany).not.toHaveBeenCalled();
+    } finally {
+      errorLog.mockRestore();
+    }
   });
 
   it("retries the credential batch, then runs the link cleanup once it succeeds", async () => {

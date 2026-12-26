@@ -61,7 +61,7 @@ import {
   fenceAdminPasswordReset,
   guardPasswordAccountCreate,
   guardPasswordAccountUpdate,
-  passwordWriteLockAcquiredAt,
+  passwordWritePreExistingResetLinkIds,
 } from "./password-write-lock.js";
 import { isAdminRole } from "./roles.js";
 import { resolveSignupLocale } from "./signup-locale.js";
@@ -521,14 +521,15 @@ export const auth = betterAuth({
         body: ctx.body,
         returned: ctx.context.returned,
       });
-      // The change runs inside its password-write lock, so the instant that
-      // lock was taken is the fence: reset links minted after it were minted
-      // with the lock held and are not stale credentials. Passed from here
-      // (not imported into credential-revocation.ts) so the password-write
-      // lock keeps importing revocation helpers without an import cycle.
+      // The change runs inside its password-write lock, which snapshotted the
+      // user's pre-existing reset-link ids under `set-password-link` at lock
+      // acquisition: any link minted after that snapshot was minted while the
+      // lock was held and is not a stale credential. Passed from here (not
+      // imported into credential-revocation.ts) so the password-write lock
+      // keeps importing revocation helpers without an import cycle.
       if (target)
         await revokeCredentialsAfterPasswordChange(target, {
-          createdAtLte: passwordWriteLockAcquiredAt(),
+          resetLinkIds: passwordWritePreExistingResetLinkIds(),
         });
     }),
   },

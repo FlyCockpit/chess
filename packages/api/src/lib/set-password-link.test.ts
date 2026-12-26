@@ -57,7 +57,6 @@ const {
 const db = prisma as unknown as {
   $transaction: MockInstance;
   $executeRaw: MockInstance;
-  $queryRaw: MockInstance;
   user: { findUnique: MockInstance };
   verification: { deleteMany: MockInstance; create: MockInstance };
 };
@@ -69,8 +68,6 @@ const pendingInvitee = {
   accounts: [{ providerId: "credential" }],
   sessions: [],
 };
-
-const dbClockNow = new Date("2026-11-04T12:00:00.321Z");
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -85,7 +82,6 @@ beforeEach(() => {
     return operation(db);
   });
   db.$executeRaw.mockResolvedValue(1);
-  db.$queryRaw.mockResolvedValue([{ now: dbClockNow }]);
   db.user.findUnique.mockResolvedValue(pendingInvitee);
   db.verification.deleteMany.mockResolvedValue({ count: 0 });
   db.verification.create.mockResolvedValue({ id: "v1" });
@@ -133,12 +129,7 @@ describe("createSetPasswordLink", () => {
     const written = db.verification.create.mock.calls[0]?.[0].data;
     expect(written.value).toBe("u1");
     expect(written.expiresAt).toEqual(expiresAt);
-    expect(written.createdAt).toEqual(dbClockNow);
     expect(written.identifier).toMatch(/^reset-password:[A-Za-z0-9_-]{43}$/);
-    const [clockSql] = db.$queryRaw.mock.calls[0] as [TemplateStringsArray];
-    expect(clockSql.join("?").replace(/\s+/g, " ").trim()).toBe(
-      "SELECT date_trunc('milliseconds', clock_timestamp()) AS now",
-    );
 
     // The link is Better-Auth's own token callback, redirecting to the web
     // reset page in the invitee's locale, flagged as an invite.
@@ -172,12 +163,10 @@ describe("createSetPasswordLink", () => {
       where: { value: "u1", identifier: { startsWith: "reset-password:" } },
     });
     const order = (mock: MockInstance) => mock.mock.invocationCallOrder[0] ?? 0;
-    // Eligibility is read after the lock is taken, inside the transaction, and
-    // PostgreSQL's clock stamps `createdAt` under the same setup lock.
+    // Eligibility is read after the lock is taken, inside the transaction.
     expect(order(db.$executeRaw)).toBeLessThan(order(db.user.findUnique));
     expect(order(db.user.findUnique)).toBeLessThan(order(db.verification.deleteMany));
-    expect(order(db.verification.deleteMany)).toBeLessThan(order(db.$queryRaw));
-    expect(order(db.$queryRaw)).toBeLessThan(order(db.verification.create));
+    expect(order(db.verification.deleteMany)).toBeLessThan(order(db.verification.create));
   });
 
   // The transaction pins a pooled connection while it may wait for the lock,
@@ -217,7 +206,6 @@ describe("createSetPasswordLink", () => {
     ).rejects.toThrow(expect.objectContaining({ name: "SetPasswordLinkRefusedError", reason }));
     expect(db.user.findUnique.mock.calls[0]?.[0].where).toEqual({ id: "u1" });
     expect(db.verification.deleteMany).not.toHaveBeenCalled();
-    expect(db.$queryRaw).not.toHaveBeenCalled();
     expect(db.verification.create).not.toHaveBeenCalled();
   });
 

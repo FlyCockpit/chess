@@ -9,8 +9,8 @@ import {
 import { LockSlotTimeoutError, withLockSlot } from "./lock-slots.js";
 import { readBodyFields } from "./request-body-field.js";
 import {
-  parseDatabaseTimestamp,
   RESET_PASSWORD_IDENTIFIER_PREFIX,
+  snapshotResetLinkIds,
 } from "./set-password-link-lock.js";
 
 /**
@@ -89,12 +89,13 @@ type HeldLock = {
   held: boolean;
   expiresAt: number;
   /**
-   * PostgreSQL's wall-clock instant (epoch ms, millisecond-truncated) when the
-   * advisory lock was acquired, captured before the session lookup and handler
-   * run: any password-reset link minted after it was minted while the lock was
-   * held. Used as the `createdAtLte` fence when a change cleans up links.
+   * Exact ids of the user's `reset-password:` verification rows committed
+   * before this `/change-password` lock was acquired (snapshotted under
+   * `set-password-link` before the session lookup and handler run). Any reset
+   * link minted after the snapshot is excluded — even in the same millisecond
+   * — and survives cleanup. `undefined` on non-change password writes.
    */
-  acquiredAt: number | undefined;
+  preExistingResetLinkIds: readonly string[] | undefined;
   /** Answers true only while the lock transaction is still open (and so still holds the lock). */
   probe: () => Promise<boolean>;
   /** A password write passed the before hook and its after hook has not confirmed it yet. */
@@ -175,7 +176,7 @@ export async function withPasswordWriteLock(
         path,
         held: false,
         expiresAt: performance.now() + HELD_FOR_MS,
-        acquiredAt: undefined,
+        preExistingResetLinkIds: undefined,
         probe: async () => false,
         unconfirmedWrites: 0,
         quarantined: false,
@@ -190,19 +191,28 @@ export async function withPasswordWriteLock(
         return await prisma.$transaction(
           async (tx) => {
             for (;;) {
-              const [row] = await tx.$queryRaw<{ locked: boolean; acquiredAt: Date }[]>`
-                SELECT pg_try_advisory_xact_lock(hashtext(${key})) AS locked,
-                       date_trunc('milliseconds', clock_timestamp()) AS "acquiredAt"`;
-              if (row?.locked) {
-                // Capture the fence instant from PostgreSQL's single clock at
-                // advisory-lock acquisition, BEFORE the awaited session lookup:
-                // any reset link minted while that lookup is in flight was
-                // minted while this lock was already held.
-                lock.acquiredAt = parseDatabaseTimestamp(row.acquiredAt).getTime();
-                break;
-              }
+              const [row] = await tx.$queryRaw<{ locked: boolean }[]>`
+                SELECT pg_try_advisory_xact_lock(hashtext(${key})) AS locked`;
+              if (row?.locked) break;
               if (performance.now() >= deadline) return busy();
               await new Promise((resolve) => setTimeout(resolve, POLL_MS));
+            }
+            if (path === CHANGE_PASSWORD_PATH) {
+              // Capture the exact pre-acquisition reset-link ids under
+              // `set-password-link` in a short inner transaction BEFORE the
+              // awaited session lookup: drains any in-flight pre-lock mint,
+              // immediately releases `set-password-link`, and avoids all
+              // clock/millisecond-truncation ambiguity. Lock order stays
+              // acyclic (`password-write -> set-password-link`) and borrows
+              // the single reserved nested lock slot.
+              const remainingForSnapshot = Math.floor(lock.expiresAt - performance.now());
+              if (remainingForSnapshot <= 0) return busy();
+              lock.preExistingResetLinkIds = await withLockSlot(() =>
+                prisma.$transaction((snapTx) => snapshotResetLinkIds(target.userId, snapTx), {
+                  isolationLevel: "ReadCommitted",
+                  timeout: Math.min(20_000, remainingForSnapshot),
+                }),
+              );
             }
             if (target.sessionId) {
               const live = await tx.session.findFirst({
@@ -255,17 +265,18 @@ export function passwordWriteLockHeld(): boolean {
 }
 
 /**
- * The instant the current request's password-write lock was acquired — epoch
- * ms as a `Date`, even after the held flag lapsed (the store lives for the
- * whole `withPasswordWriteLock` run, and the lock really was held at that
- * instant either way). `undefined` outside any password write. The fence for
- * which password-reset links a password change may delete: one minted after
- * this instant was minted while the lock was held, so it is not a stale
- * credential the change should revoke.
+ * The exact ids of the user's `reset-password:` rows committed before the
+ * current `/change-password` lock was acquired — even after the held flag
+ * lapsed (the store lives for the whole `withPasswordWriteLock` run, and the
+ * snapshot was taken at lock acquisition either way). `undefined` outside a
+ * `/change-password` lock. Used as the exact fence for which password-reset
+ * links a password change may delete: any link minted after the snapshot was
+ * minted while the lock was held and is not revoked, even in the same
+ * millisecond.
  */
-export function passwordWriteLockAcquiredAt(): Date | undefined {
-  const lock = heldFor.getStore();
-  return lock?.acquiredAt !== undefined ? new Date(lock.acquiredAt) : undefined;
+export function passwordWritePreExistingResetLinkIds(): readonly string[] | undefined {
+  const ids = heldFor.getStore()?.preExistingResetLinkIds;
+  return ids ? [...ids] : undefined;
 }
 
 /**

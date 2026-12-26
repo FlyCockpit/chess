@@ -183,12 +183,6 @@ const db = vi.hoisted(() => {
     chessMatch: { updateMany: (args: unknown) => cancelMatches(args, ctx) },
     $executeRaw: (strings: TemplateStringsArray, ...values: unknown[]) =>
       execute(strings, values, ctx),
-    $queryRaw: async (strings: TemplateStringsArray) => {
-      expect(strings.join("?").replace(/\s+/g, " ").trim()).toBe(
-        "SELECT date_trunc('milliseconds', clock_timestamp()) AS now",
-      );
-      return [{ now: new Date() }];
-    },
     user: {
       findUnique: async () => {
         const row = {
