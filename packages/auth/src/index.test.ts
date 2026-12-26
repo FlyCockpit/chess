@@ -95,8 +95,18 @@ const prismaStub = vi.hoisted(() => {
     runnerMachine: { updateMany: async () => ({ count: 0 }) },
     chessMatch: { updateMany: async () => ({ count: 0 }) },
     $executeRaw: async (..._sql: unknown[]) => 1,
-    // The password-write lock's `pg_try_advisory_xact_lock` and its probe.
-    $queryRaw: vi.fn(async (..._sql: unknown[]) => [{ locked: true }]),
+    // The password-write lock's `pg_try_advisory_xact_lock`, its probe, and
+    // PostgreSQL clock reads (`readDatabaseNow`).
+    $queryRaw: vi.fn(
+      async (
+        strings?: TemplateStringsArray,
+        ..._values: unknown[]
+      ): Promise<({ now: Date } | { locked: boolean; acquiredAt?: Date })[]> => {
+        const now = new Date();
+        if (strings?.join("?").includes("AS now")) return [{ now }];
+        return [{ locked: true, acquiredAt: now }];
+      },
+    ),
     session: {
       findFirst: async ({ where }: { where: Record<string, unknown> }) =>
         table("session").find((row) => matches(row, where)) ?? null,
@@ -1156,22 +1166,69 @@ describe("Better-Auth config", () => {
   });
 
   it("revokes CLI credentials and reset links after a change that signed out other devices, fenced by the lock instant", async () => {
-    revokeCredentialsAfterPasswordChange.mockClear();
-    await options.hooks?.after?.({
-      path: "/change-password",
-      body: { revokeOtherSessions: true },
-      context: { returned: { token: "t", user: { id: "u1" } } },
-    });
-    expect(revokeCredentialsAfterPasswordChange).toHaveBeenCalledWith(
-      { userId: "u1", revokeOtherSessions: true, keepSessionToken: "t" },
-      // The hook runs outside the lock wrapper in this unit test, so no lock
-      // instant is available; apps/server's wrapper supplies it in production.
-      { createdAtLte: undefined },
-    );
+    const acquiredAt = new Date("2026-12-26T08:12:34.567Z");
+    const changeReq = (revokeOtherSessions: boolean) =>
+      new Request("https://app.example.test/api/auth/change-password", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ revokeOtherSessions }),
+      });
+    prismaStub.memory.db = {
+      session: [{ id: "s1", userId: "u1", expiresAt: new Date(Date.now() + 60_000) }],
+    };
+    try {
+      // Production path: the after-hook runs inside withPasswordWriteLock and
+      // forwards the real PostgreSQL lock-acquisition cutoff.
+      revokeCredentialsAfterPasswordChange.mockClear();
+      prismaStub.tx.$queryRaw.mockResolvedValueOnce([{ locked: true, acquiredAt }]);
+      await withPasswordWriteLock(
+        "/change-password",
+        changeReq(true),
+        async () => {
+          await options.hooks?.after?.({
+            path: "/change-password",
+            body: { revokeOtherSessions: true },
+            context: { returned: { token: "t", user: { id: "u1" } } },
+          });
+          return new Response(null, { status: 200 });
+        },
+        { getSession: async () => ({ user: { id: "u1" }, session: { id: "s1" } }) },
+      );
+      expect(revokeCredentialsAfterPasswordChange).toHaveBeenCalledWith(
+        { userId: "u1", revokeOtherSessions: true, keepSessionToken: "t" },
+        { createdAtLte: acquiredAt },
+      );
 
-    // A change that kept other sessions still cleans up its reset links —
-    // the password those links were minted against is gone either way — but
-    // with no session token to keep.
+      // A change that kept other sessions still cleans up its reset links with
+      // the same lock cutoff — the password those links were minted against is
+      // gone either way — but with no session token to keep.
+      const secondAcquiredAt = new Date("2026-12-26T08:13:45.678Z");
+      revokeCredentialsAfterPasswordChange.mockClear();
+      prismaStub.tx.$queryRaw.mockResolvedValueOnce([
+        { locked: true, acquiredAt: secondAcquiredAt },
+      ]);
+      await withPasswordWriteLock(
+        "/change-password",
+        changeReq(false),
+        async () => {
+          await options.hooks?.after?.({
+            path: "/change-password",
+            body: { revokeOtherSessions: false },
+            context: { returned: { token: "t", user: { id: "u1" } } },
+          });
+          return new Response(null, { status: 200 });
+        },
+        { getSession: async () => ({ user: { id: "u1" }, session: { id: "s1" } }) },
+      );
+      expect(revokeCredentialsAfterPasswordChange).toHaveBeenCalledWith(
+        { userId: "u1", revokeOtherSessions: false },
+        { createdAtLte: secondAcquiredAt },
+      );
+    } finally {
+      prismaStub.memory.db = null;
+    }
+
+    // Outside the lock wrapper, no lock instant is available.
     revokeCredentialsAfterPasswordChange.mockClear();
     await options.hooks?.after?.({
       path: "/change-password",

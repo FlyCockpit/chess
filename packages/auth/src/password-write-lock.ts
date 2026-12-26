@@ -8,7 +8,10 @@ import {
 } from "./credential-revocation.js";
 import { LockSlotTimeoutError, withLockSlot } from "./lock-slots.js";
 import { readBodyFields } from "./request-body-field.js";
-import { RESET_PASSWORD_IDENTIFIER_PREFIX } from "./set-password-link-lock.js";
+import {
+  parseDatabaseTimestamp,
+  RESET_PASSWORD_IDENTIFIER_PREFIX,
+} from "./set-password-link-lock.js";
 
 /**
  * Password writes for one user happen one at a time.
@@ -86,11 +89,12 @@ type HeldLock = {
   held: boolean;
   expiresAt: number;
   /**
-   * The wall-clock instant the advisory lock was taken, before the handler
-   * ran: any password-reset link minted after it was minted by code that had
-   * the lock. Used as the `createdAtLte` fence when a change cleans up links.
+   * PostgreSQL's wall-clock instant (epoch ms, millisecond-truncated) when the
+   * advisory lock was acquired, captured before the session lookup and handler
+   * run: any password-reset link minted after it was minted while the lock was
+   * held. Used as the `createdAtLte` fence when a change cleans up links.
    */
-  acquiredAt: number;
+  acquiredAt: number | undefined;
   /** Answers true only while the lock transaction is still open (and so still holds the lock). */
   probe: () => Promise<boolean>;
   /** A password write passed the before hook and its after hook has not confirmed it yet. */
@@ -171,7 +175,7 @@ export async function withPasswordWriteLock(
         path,
         held: false,
         expiresAt: performance.now() + HELD_FOR_MS,
-        acquiredAt: 0,
+        acquiredAt: undefined,
         probe: async () => false,
         unconfirmedWrites: 0,
         quarantined: false,
@@ -186,9 +190,17 @@ export async function withPasswordWriteLock(
         return await prisma.$transaction(
           async (tx) => {
             for (;;) {
-              const [row] = await tx.$queryRaw<{ locked: boolean }[]>`
-                SELECT pg_try_advisory_xact_lock(hashtext(${key})) AS locked`;
-              if (row?.locked) break;
+              const [row] = await tx.$queryRaw<{ locked: boolean; acquiredAt: Date }[]>`
+                SELECT pg_try_advisory_xact_lock(hashtext(${key})) AS locked,
+                       date_trunc('milliseconds', clock_timestamp()) AS "acquiredAt"`;
+              if (row?.locked) {
+                // Capture the fence instant from PostgreSQL's single clock at
+                // advisory-lock acquisition, BEFORE the awaited session lookup:
+                // any reset link minted while that lookup is in flight was
+                // minted while this lock was already held.
+                lock.acquiredAt = parseDatabaseTimestamp(row.acquiredAt).getTime();
+                break;
+              }
               if (performance.now() >= deadline) return busy();
               await new Promise((resolve) => setTimeout(resolve, POLL_MS));
             }
@@ -212,11 +224,6 @@ export async function withPasswordWriteLock(
                 SELECT pg_try_advisory_xact_lock(hashtext(${key})) AS locked`;
               return again?.locked === true;
             };
-            // The fence instant: any reset link minted after this was minted
-            // while this lock was held. Epoch ms, NOT `expiresAt`'s
-            // performance.now() — the fence is compared against Postgres
-            // `createdAt` values, so it must share Postgres's wall clock.
-            lock.acquiredAt = Date.now();
             lock.held = true;
             lapse = setTimeout(() => {
               lock.held = false;
@@ -258,7 +265,7 @@ export function passwordWriteLockHeld(): boolean {
  */
 export function passwordWriteLockAcquiredAt(): Date | undefined {
   const lock = heldFor.getStore();
-  return lock ? new Date(lock.acquiredAt) : undefined;
+  return lock?.acquiredAt !== undefined ? new Date(lock.acquiredAt) : undefined;
 }
 
 /**

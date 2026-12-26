@@ -145,15 +145,18 @@ vi.mock("@cockpit-chess/db", () => {
           const result = await work({
             $executeRaw: open(async () => 1),
             $queryRaw: open(async (strings: TemplateStringsArray, ...values: unknown[]) => {
-              if (!strings.join("?").includes("pg_try_advisory_xact_lock(hashtext(?))")) {
+              const sql = strings.join("?");
+              if (sql.includes("AS now")) return [{ now: new Date() }];
+              if (!sql.includes("pg_try_advisory_xact_lock(hashtext(?))")) {
                 throw new Error("unexpected SQL");
               }
               const key = String(values[0]);
-              if (held.includes(key)) return [{ locked: true }]; // re-entrant
-              if (tables.locks.has(key)) return [{ locked: false }];
+              const acquiredAt = new Date();
+              if (held.includes(key)) return [{ locked: true, acquiredAt }]; // re-entrant
+              if (tables.locks.has(key)) return [{ locked: false, acquiredAt }];
               tables.locks.add(key);
               held.push(key);
-              return [{ locked: true }];
+              return [{ locked: true, acquiredAt }];
             }),
             session: { findFirst: open(session.findFirst) },
             user: { findUnique: open(user.findUnique) },

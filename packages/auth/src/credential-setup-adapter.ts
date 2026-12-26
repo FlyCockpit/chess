@@ -18,6 +18,7 @@ import {
   deleteResetLinks,
   lockSetPasswordLinks,
   RESET_PASSWORD_IDENTIFIER_PREFIX,
+  readDatabaseNow,
 } from "./set-password-link-lock.js";
 import { clearPendingInvitePassword } from "./sso-invite-activation.js";
 import {
@@ -76,11 +77,13 @@ export function createCredentialSetupAdapter(database = prisma) {
       /** Current non-FK auth proofs must share deletion's owner fence. */
       const createVerification = async <T>(
         data: Record<string, unknown>,
-        write: (adapter: Adapter) => Promise<T>,
+        write: (adapter: Adapter, createdAt?: Date) => Promise<T>,
       ): Promise<T> => {
         const { identifier, value } = data;
         if (typeof identifier !== "string" || typeof value !== "string")
           throw new Error("Authentication verification requires an identifier and value");
+        const isResetPassword = identifier.startsWith(RESET_PASSWORD_IDENTIFIER_PREFIX);
+        if (isResetPassword && value.trim().length === 0) throw new APIError("UNAUTHORIZED");
         const insert = async (client: Prisma.TransactionClient, writer: Adapter) => {
           // Resolve children through their live challenge/session anchor. Resolve
           // again after acquiring the owner's lock: an early lookup is no proof
@@ -157,8 +160,13 @@ export function createCredentialSetupAdapter(database = prisma) {
           } else {
             await lockCliCredentials(owner, client);
           }
+          // Serialize reset-password link minting with password-change/reset
+          // link cleanup (which always takes set-password-link, even when
+          // revokeOtherSessions is false and cli-credentials is not taken).
+          // Taken after cli-credentials to preserve password -> cli -> setup.
+          if (isResetPassword) await lockSetPasswordLinks(owner, client);
           if (!(await ownerActiveInTransaction(client, owner))) {
-            if (identifier.startsWith(RESET_PASSWORD_IDENTIFIER_PREFIX))
+            if (isResetPassword)
               throw new APIError("UNAUTHORIZED", {
                 code: RESET_ACCOUNT_UNAVAILABLE_CODE,
                 message: "Authentication request unavailable",
@@ -166,7 +174,8 @@ export function createCredentialSetupAdapter(database = prisma) {
             throw new APIError("UNAUTHORIZED");
           }
           if ((await resolveOwner()) !== owner) throw new APIError("UNAUTHORIZED");
-          return write(writer);
+          const createdAt = isResetPassword ? await readDatabaseNow(client) : undefined;
+          return write(writer, createdAt);
         };
         if (tx) return insert(tx, inner);
         return withLockSlot(() =>
@@ -355,7 +364,12 @@ export function createCredentialSetupAdapter(database = prisma) {
           forceAllowId?: boolean;
         }): Promise<R> => {
           if (args.model.toLowerCase() === "verification")
-            return createVerification(args.data, (writer) => writer.create<T, R>(args));
+            return createVerification(args.data, (writer, createdAt) => {
+              if (!createdAt) return writer.create<T, R>(args);
+              const data = { ...args.data };
+              Reflect.set(data, "createdAt", createdAt);
+              return writer.create<T, R>({ ...args, data });
+            });
           if (args.model.toLowerCase() === "session" && args.data.impersonatedBy) {
             if (tx) throw new Error("Impersonation cannot nest inside a reset transaction");
             const binding = Object.getOwnPropertyDescriptor(args.data, impersonationSessionBinding)

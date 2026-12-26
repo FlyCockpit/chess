@@ -5,16 +5,22 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const db = vi.hoisted(() => ({
   verification: { deleteMany: vi.fn() },
   $executeRaw: vi.fn(),
+  $queryRaw: vi.fn(),
 }));
 const tx = vi.hoisted(() => ({
   verification: { deleteMany: vi.fn() },
   $executeRaw: vi.fn(),
+  $queryRaw: vi.fn(),
 }));
 vi.mock("@cockpit-chess/db", () => ({ default: db }));
 
-const { deleteResetLinks, lockSetPasswordLinks, setPasswordLinkLockKey } = await import(
-  "./set-password-link-lock"
-);
+const {
+  deleteResetLinks,
+  lockSetPasswordLinks,
+  parseDatabaseTimestamp,
+  readDatabaseNow,
+  setPasswordLinkLockKey,
+} = await import("./set-password-link-lock");
 const prisma = (await import("@cockpit-chess/db")).default;
 
 beforeEach(() => {
@@ -63,5 +69,29 @@ describe("deleteResetLinks", () => {
         createdAt: { lte: fence },
       },
     });
+  });
+});
+
+describe("readDatabaseNow and parseDatabaseTimestamp", () => {
+  it("reads PostgreSQL's millisecond-truncated clock_timestamp on the default client or tx", async () => {
+    const stamped = new Date("2026-12-26T08:15:30.123Z");
+    db.$queryRaw.mockResolvedValueOnce([{ now: stamped }]);
+    await expect(readDatabaseNow()).resolves.toEqual(stamped);
+    const [defaultStrings] = db.$queryRaw.mock.calls[0] as [TemplateStringsArray];
+    expect(defaultStrings.join("?").replace(/\s+/g, " ").trim()).toBe(
+      "SELECT date_trunc('milliseconds', clock_timestamp()) AS now",
+    );
+
+    tx.$queryRaw.mockResolvedValueOnce([{ now: stamped.toISOString() }]);
+    await expect(readDatabaseNow(tx as never)).resolves.toEqual(stamped);
+    expect(db.$queryRaw).toHaveBeenCalledTimes(1);
+  });
+
+  it("fails closed when the database clock query returns nothing or an invalid timestamp", async () => {
+    db.$queryRaw.mockResolvedValueOnce([]);
+    await expect(readDatabaseNow()).rejects.toThrow(/valid timestamp/);
+    expect(() => parseDatabaseTimestamp(null)).toThrow(/valid timestamp/);
+    expect(() => parseDatabaseTimestamp("not-a-timestamp")).toThrow(/valid timestamp/);
+    expect(() => parseDatabaseTimestamp(new Date(Number.NaN))).toThrow(/valid timestamp/);
   });
 });

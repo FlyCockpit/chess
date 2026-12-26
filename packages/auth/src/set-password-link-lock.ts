@@ -27,6 +27,34 @@ export function setPasswordLinkLockKey(userId: string): string {
 export const RESET_PASSWORD_IDENTIFIER_PREFIX = "reset-password:";
 
 /**
+ * Normalizes a PostgreSQL `timestamptz` cell returned by `$queryRaw` into a
+ * valid UTC `Date` (millisecond precision). Fails closed when the driver
+ * returns nothing or an unparseable value so a fence or mint never silently
+ * falls back to an app server's local clock.
+ */
+export function parseDatabaseTimestamp(value: unknown): Date {
+  const parsed = value instanceof Date ? value : typeof value === "string" ? new Date(value) : null;
+  if (!parsed || Number.isNaN(parsed.getTime())) {
+    throw new Error("Database clock query did not return a valid timestamp");
+  }
+  return parsed;
+}
+
+/**
+ * Reads PostgreSQL's current wall clock truncated to millisecond precision
+ * (matching `TIMESTAMP(3)` columns such as `Verification.createdAt`). Using
+ * one authoritative DB clock for both reset-link `createdAt` stamps and
+ * password-write fence cutoffs avoids cross-replica and app-vs-DB clock skew.
+ */
+export async function readDatabaseNow(
+  db: Pick<Prisma.TransactionClient, "$queryRaw"> = prisma,
+): Promise<Date> {
+  const [row] = await db.$queryRaw<{ now: Date }[]>`
+    SELECT date_trunc('milliseconds', clock_timestamp()) AS now`;
+  return parseDatabaseTimestamp(row?.now);
+}
+
+/**
  * The lock statement: for a batch `prisma.$transaction` (the default client),
  * or inside an interactive transaction (pass its `tx`). A transaction that
  * takes it runs in a lock slot (lock-slots.ts).

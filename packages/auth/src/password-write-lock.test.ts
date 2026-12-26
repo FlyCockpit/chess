@@ -5,6 +5,8 @@ const db = vi.hoisted(() => ({
   verification: { findFirst: vi.fn() },
   user: { findUnique: vi.fn() },
   sessionFindFirst: vi.fn(),
+  queryRaw: vi.fn(),
+  now: () => new Date(),
   $transaction: vi.fn(),
 }));
 
@@ -41,17 +43,20 @@ const post = (path: string, body: unknown, query = "") =>
 beforeEach(() => {
   vi.clearAllMocks();
   db.locks.clear();
+  db.now = () => new Date();
   db.user.findUnique.mockResolvedValue({ deletionRequestedAt: null });
   db.$transaction.mockImplementation(async (work: (tx: unknown) => Promise<unknown>) => {
     const held: string[] = [];
     try {
       return await work({
-        $queryRaw: async (_strings: TemplateStringsArray, key: string) => {
-          if (held.includes(key)) return [{ locked: true }]; // re-entrant
-          if (db.locks.has(key)) return [{ locked: false }];
+        $queryRaw: async (strings: TemplateStringsArray, key: string) => {
+          db.queryRaw(strings, key);
+          const acquiredAt = db.now();
+          if (held.includes(key)) return [{ locked: true, acquiredAt }]; // re-entrant
+          if (db.locks.has(key)) return [{ locked: false, acquiredAt }];
           db.locks.add(key);
           held.push(key);
-          return [{ locked: true }];
+          return [{ locked: true, acquiredAt }];
         },
         session: { findFirst: db.sessionFindFirst },
       });
@@ -165,8 +170,11 @@ describe("withPasswordWriteLock", () => {
     expect(db.$transaction).not.toHaveBeenCalled();
   });
 
-  it("reports the epoch instant the lock was acquired, inside the write and after it lapsed", async () => {
-    const before = Date.now();
+  it("reports PostgreSQL's lock-acquisition timestamp inside the write and after it lapsed", async () => {
+    // Deliberately skewed away from the app server's Date.now() to prove the
+    // fence comes from PostgreSQL's clock, not the local Node process.
+    const dbInstant = new Date("2026-12-20T12:34:56.789Z");
+    db.now = () => dbInstant;
     let inside: Date | undefined;
     let lapsed: Date | undefined;
     await withPasswordWriteLock(
@@ -174,12 +182,7 @@ describe("withPasswordWriteLock", () => {
       post("/admin/set-user-password", { userId: "u1" }),
       async () => {
         inside = passwordWriteLockAcquiredAt();
-        expect(inside).toBeInstanceOf(Date);
-        expect(inside?.getTime()).toBeGreaterThanOrEqual(before);
-        expect(inside?.getTime()).toBeLessThanOrEqual(Date.now());
-        // Not the monotonic performance.now() clock the held window uses: it
-        // reads as ~0 against a page-load-relative timeline.
-        expect(inside?.getTime()).toBeGreaterThan(performance.now());
+        expect(inside).toEqual(dbInstant);
         // Still the lock instant once the held flag has lapsed (26 s later on
         // the monotonic clock): the store lives for the whole write, and the
         // lock really was held at that instant.
@@ -188,7 +191,7 @@ describe("withPasswordWriteLock", () => {
         try {
           expect(passwordWriteLockHeld()).toBe(false);
           lapsed = passwordWriteLockAcquiredAt();
-          expect(lapsed).toEqual(inside);
+          expect(lapsed).toEqual(dbInstant);
         } finally {
           spy.mockRestore();
         }
@@ -196,10 +199,61 @@ describe("withPasswordWriteLock", () => {
       },
       { getSession: noSession },
     );
-    expect(inside).toBeDefined();
-    expect(lapsed).toEqual(inside);
+    expect(inside).toEqual(dbInstant);
+    expect(lapsed).toEqual(dbInstant);
+    const [sql] = db.queryRaw.mock.calls[0] as [TemplateStringsArray];
+    expect(sql.join("?").replace(/\s+/g, " ").trim()).toBe(
+      `SELECT pg_try_advisory_xact_lock(hashtext(?)) AS locked, date_trunc('milliseconds', clock_timestamp()) AS "acquiredAt"`,
+    );
     // Outside any lock: nothing to fence with.
     expect(passwordWriteLockAcquiredAt()).toBeUndefined();
+  });
+
+  it("captures acquiredAt at advisory-lock acquisition, before a delayed session lookup", async () => {
+    const atLock = new Date("2026-12-26T08:00:00.100Z");
+    const afterLookup = new Date("2026-12-26T08:00:05.900Z");
+    let currentDbTime = atLock;
+    db.now = () => currentDbTime;
+    db.sessionFindFirst.mockImplementationOnce(async () => {
+      // Simulate a stalled session lookup during which both DB and app clocks
+      // advance (e.g. forgot-password minting a link in the interval).
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      currentDbTime = afterLookup;
+      return { id: "s1" };
+    });
+
+    let seenCutoff: Date | undefined;
+    const res = await withPasswordWriteLock(
+      "/change-password",
+      post("/change-password", {}),
+      async () => {
+        seenCutoff = passwordWriteLockAcquiredAt();
+        return ok();
+      },
+      { getSession: async () => ({ user: { id: "u1" }, session: { id: "s1" } }) },
+    );
+    expect(res.status).toBe(200);
+    expect(seenCutoff).toEqual(atLock);
+    expect(seenCutoff).not.toEqual(afterLookup);
+  });
+
+  it("fails closed when the advisory-lock query omits a valid database timestamp", async () => {
+    db.$transaction.mockImplementationOnce(async (work: (tx: unknown) => Promise<unknown>) =>
+      work({
+        $queryRaw: async () => [{ locked: true }],
+        session: { findFirst: db.sessionFindFirst },
+      }),
+    );
+    const run = vi.fn(async () => ok());
+    await expect(
+      withPasswordWriteLock(
+        "/admin/set-user-password",
+        post("/admin/set-user-password", { userId: "u1" }),
+        run,
+        { getSession: noSession },
+      ),
+    ).rejects.toThrow(/valid timestamp/);
+    expect(run).not.toHaveBeenCalled();
   });
 
   it("re-checks a change's session inside the lock and answers 401 without running when it is gone", async () => {
@@ -315,7 +369,7 @@ describe("withPasswordWriteLock", () => {
         const result = await work({
           $queryRaw: async () => {
             if (state.closed) throw new Error("Transaction already closed");
-            return [{ locked: true }];
+            return [{ locked: true, acquiredAt: db.now() }];
           },
           session: { findFirst: db.sessionFindFirst },
         });

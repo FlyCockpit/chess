@@ -7,6 +7,7 @@ import {
   deleteResetLinks,
   lockSetPasswordLinks,
   RESET_PASSWORD_IDENTIFIER_PREFIX,
+  readDatabaseNow,
 } from "@cockpit-chess/auth/set-password-link-lock";
 import { DEFAULT_LOCALE, isSupportedLocale } from "@cockpit-chess/config/locales";
 import prisma, { type Prisma } from "@cockpit-chess/db";
@@ -136,11 +137,15 @@ export async function createSetPasswordLink({
       if (!isInvitePending(target)) throw new SetPasswordLinkRefusedError("not-pending");
       if (isUserBanned(target)) throw new SetPasswordLinkRefusedError("archived");
       await deleteResetLinks(userId, tx);
+      // Stamp `createdAt` from PostgreSQL's single clock (matching the
+      // password-write fence cutoff) while holding the setup lock.
+      const createdAt = await readDatabaseNow(tx);
       await tx.verification.create({
         data: {
           identifier: `${RESET_PASSWORD_IDENTIFIER_PREFIX}${token}`,
           value: userId,
           expiresAt,
+          createdAt,
         },
         select: { id: true },
       });
