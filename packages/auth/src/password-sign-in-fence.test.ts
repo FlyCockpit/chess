@@ -35,9 +35,16 @@ vi.mock("@cockpit-chess/db", () => {
       if (condition === null || typeof condition !== "object" || condition instanceof Date) {
         return value === condition;
       }
-      const c = condition as { in?: unknown[]; startsWith?: string; not?: unknown; gt?: Date };
+      const c = condition as {
+        in?: unknown[];
+        startsWith?: string;
+        not?: unknown;
+        gt?: Date;
+        lte?: Date;
+      };
       if (c.in) return c.in.includes(value);
       if (c.gt) return value instanceof Date && value > c.gt;
+      if (c.lte !== undefined) return value instanceof Date && value <= c.lte;
       if (c.startsWith !== undefined) return String(value).startsWith(c.startsWith);
       if ("not" in c) return value !== c.not;
       throw new Error(`unsupported condition on ${field}`);
@@ -54,6 +61,8 @@ vi.mock("@cockpit-chess/db", () => {
       async ({ where }: { where: Where }) =>
         (tables.db[model] ?? []).find((row) => matches(row, where)) ?? null,
     ),
+    findMany: async ({ where }: { where: Where }) =>
+      (tables.db[model] ?? []).filter((row) => matches(row, where)),
     findUnique: logged(
       `${model}.findUnique`,
       async ({ where }: { where: Where }) =>
@@ -152,7 +161,9 @@ vi.mock("@cockpit-chess/db", () => {
             user: { findUnique: open(user.findUnique) },
             verification: {
               findFirst: open(verification.findFirst),
+              findMany: open(verification.findMany),
               create: open(verification.create),
+              deleteMany: open(verification.deleteMany),
             },
           });
           // Like Prisma: an interactive transaction that expired before the
@@ -182,6 +193,7 @@ const {
   revokeCredentialsAfterPasswordChange,
   revokeCredentialsAfterPasswordReset,
 } = await import("./credential-revocation");
+const { isResetLinkRedeemable, recordResetLinkMailed } = await import("./password-reset-links");
 const fence = await import("./password-sign-in-fence");
 const writeLock = await import("./password-write-lock");
 
@@ -283,7 +295,8 @@ const auth = betterAuth({
   session: {
     additionalFields: { authenticatedAt: { type: "date", required: false, input: false } },
   },
-  // The wiring index.ts uses.
+  // The wiring index.ts uses: every successful change revokes its pre-lock
+  // reset-link snapshot captured when its password-write lock was acquired.
   hooks: {
     after: createAuthMiddleware(async (ctx) => {
       const target = passwordChangeRevocationTarget({
@@ -291,7 +304,10 @@ const auth = betterAuth({
         body: ctx.body,
         returned: ctx.context.returned,
       });
-      if (target) await revokeCredentialsAfterPasswordChange(target);
+      if (target)
+        await revokeCredentialsAfterPasswordChange(target, {
+          resetLinkIds: writeLock.passwordWritePreExistingResetLinkIds(),
+        });
     }),
   },
   databaseHooks: {
@@ -983,6 +999,100 @@ describe("password change vs password reset (real Better-Auth handler)", {
     expect((await change(cookie)).status).toBe(200);
     expect(sessionsOf()).toHaveLength(2);
     expect(await passwordWorks(OLD_PASSWORD)).toBe(false);
+    expect(await passwordWorks(ATTACKER_PASSWORD)).toBe(true);
+  });
+
+  // Every successful change revokes the account's outstanding reset links:
+  // the password they were minted against is gone, so each is a live takeover
+  // credential whether or not the user asked to sign out other devices.
+  it.each([true, false] as const)(
+    "a change (revokeOtherSessions: %s) deletes an outstanding mailed reset link minted before its lock",
+    async (revokeOtherSessions) => {
+      await signedIn();
+      const cookie = await signedIn();
+      resetSeq += 1;
+      const token = `pre-change-reset-${resetSeq}`;
+      tables.db.verification?.push({
+        id: `v-pre-change-${resetSeq}`,
+        identifier: `reset-password:${token}`,
+        value: USER,
+        expiresAt: new Date(Date.now() + 3_600_000),
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+      // The link was mailed (forgot password), so it is redeemable now.
+      expect(await recordResetLinkMailed({ token, userId: USER, email: EMAIL })).toBe(true);
+      expect(await isResetLinkRedeemable(token)).toBe(true);
+
+      const res = await change(cookie, revokeOtherSessions);
+      expect(res.status).toBe(200);
+      // The link (and its mailed record) is gone: the change's cleanup deleted
+      // every `reset-password:` row minted before its lock instant.
+      const linkIdentifier = `reset-password:${token}`;
+      expect((tables.db.verification ?? []).some((row) => row.identifier === linkIdentifier)).toBe(
+        false,
+      );
+      // Session semantics are unchanged by the link cleanup: the change keeps
+      // every session when it kept other devices…
+      if (!revokeOtherSessions) {
+        expect(sessionsOf()).toHaveLength(2);
+        return;
+      }
+      // …and only its own when it signed them out.
+      expect(sessionsOf()).toHaveLength(1);
+    },
+  );
+
+  it("a change deletes a pre-lock link and keeps a post-lock link even when both share the exact same millisecond", async () => {
+    const cookie = await signedIn();
+    const sameMs = new Date("2026-12-26T08:00:00.100Z");
+    resetSeq += 1;
+    const preToken = `pre-same-ms-${resetSeq}`;
+    tables.db.verification?.push({
+      id: `v-pre-same-ms-${resetSeq}`,
+      identifier: `reset-password:${preToken}`,
+      value: USER,
+      expiresAt: new Date(Date.now() + 3_600_000),
+      createdAt: sameMs,
+      updatedAt: sameMs,
+    });
+    expect(await recordResetLinkMailed({ token: preToken, userId: USER, email: EMAIL })).toBe(true);
+
+    const pause = pausePoint();
+    // Park the change after its lock transaction took the advisory lock and
+    // captured the pre-existing reset-link snapshot, before Better-Auth wrote
+    // the hash: a forgot-password mail minted here happens while the change
+    // holds the lock — even with the exact same `createdAt` millisecond.
+    stage.afterHashVerify = pause.wait;
+    const changing = change(cookie, true);
+    await pause.reached;
+    resetSeq += 1;
+    const postToken = `post-same-ms-${resetSeq}`;
+    tables.db.verification?.push({
+      id: `v-post-same-ms-${resetSeq}`,
+      identifier: `reset-password:${postToken}`,
+      value: USER,
+      expiresAt: new Date(Date.now() + 3_600_000),
+      createdAt: sameMs,
+      updatedAt: sameMs,
+    });
+    expect(await recordResetLinkMailed({ token: postToken, userId: USER, email: EMAIL })).toBe(
+      true,
+    );
+    pause.release();
+
+    expect((await changing).status).toBe(200);
+    // Exact ordering: the pre-lock link is deleted while the post-lock link
+    // minted in the exact same millisecond survives and remains redeemable.
+    expect(
+      (tables.db.verification ?? []).some((row) => row.identifier === `reset-password:${preToken}`),
+    ).toBe(false);
+    expect(
+      (tables.db.verification ?? []).some(
+        (row) => row.identifier === `reset-password:${postToken}`,
+      ),
+    ).toBe(true);
+    expect(await isResetLinkRedeemable(postToken)).toBe(true);
     expect(await passwordWorks(ATTACKER_PASSWORD)).toBe(true);
   });
 

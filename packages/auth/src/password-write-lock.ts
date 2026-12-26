@@ -8,7 +8,10 @@ import {
 } from "./credential-revocation.js";
 import { LockSlotTimeoutError, withLockSlot } from "./lock-slots.js";
 import { readBodyFields } from "./request-body-field.js";
-import { RESET_PASSWORD_IDENTIFIER_PREFIX } from "./set-password-link-lock.js";
+import {
+  RESET_PASSWORD_IDENTIFIER_PREFIX,
+  snapshotResetLinkIds,
+} from "./set-password-link-lock.js";
 
 /**
  * Password writes for one user happen one at a time.
@@ -85,6 +88,14 @@ type HeldLock = {
   path: string;
   held: boolean;
   expiresAt: number;
+  /**
+   * Exact ids of the user's `reset-password:` verification rows committed
+   * before this `/change-password` lock was acquired (snapshotted under
+   * `set-password-link` before the session lookup and handler run). Any reset
+   * link minted after the snapshot is excluded — even in the same millisecond
+   * — and survives cleanup. `undefined` on non-change password writes.
+   */
+  preExistingResetLinkIds: readonly string[] | undefined;
   /** Answers true only while the lock transaction is still open (and so still holds the lock). */
   probe: () => Promise<boolean>;
   /** A password write passed the before hook and its after hook has not confirmed it yet. */
@@ -165,6 +176,7 @@ export async function withPasswordWriteLock(
         path,
         held: false,
         expiresAt: performance.now() + HELD_FOR_MS,
+        preExistingResetLinkIds: undefined,
         probe: async () => false,
         unconfirmedWrites: 0,
         quarantined: false,
@@ -184,6 +196,23 @@ export async function withPasswordWriteLock(
               if (row?.locked) break;
               if (performance.now() >= deadline) return busy();
               await new Promise((resolve) => setTimeout(resolve, POLL_MS));
+            }
+            if (path === CHANGE_PASSWORD_PATH) {
+              // Capture the exact pre-acquisition reset-link ids under
+              // `set-password-link` in a short inner transaction BEFORE the
+              // awaited session lookup: drains any in-flight pre-lock mint,
+              // immediately releases `set-password-link`, and avoids all
+              // clock/millisecond-truncation ambiguity. Lock order stays
+              // acyclic (`password-write -> set-password-link`) and borrows
+              // the single reserved nested lock slot.
+              const remainingForSnapshot = Math.floor(lock.expiresAt - performance.now());
+              if (remainingForSnapshot <= 0) return busy();
+              lock.preExistingResetLinkIds = await withLockSlot(() =>
+                prisma.$transaction((snapTx) => snapshotResetLinkIds(target.userId, snapTx), {
+                  isolationLevel: "ReadCommitted",
+                  timeout: Math.min(20_000, remainingForSnapshot),
+                }),
+              );
             }
             if (target.sessionId) {
               const live = await tx.session.findFirst({
@@ -233,6 +262,21 @@ export async function withPasswordWriteLock(
 export function passwordWriteLockHeld(): boolean {
   const lock = heldFor.getStore();
   return lock?.held === true && performance.now() < lock.expiresAt;
+}
+
+/**
+ * The exact ids of the user's `reset-password:` rows committed before the
+ * current `/change-password` lock was acquired — even after the held flag
+ * lapsed (the store lives for the whole `withPasswordWriteLock` run, and the
+ * snapshot was taken at lock acquisition either way). `undefined` outside a
+ * `/change-password` lock. Used as the exact fence for which password-reset
+ * links a password change may delete: any link minted after the snapshot was
+ * minted while the lock was held and is not revoked, even in the same
+ * millisecond.
+ */
+export function passwordWritePreExistingResetLinkIds(): readonly string[] | undefined {
+  const ids = heldFor.getStore()?.preExistingResetLinkIds;
+  return ids ? [...ids] : undefined;
 }
 
 /**

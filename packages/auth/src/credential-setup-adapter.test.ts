@@ -146,8 +146,36 @@ describe("owned Verification insertion fence", () => {
       data: { identifier, value, expiresAt: new Date(Date.now() + 600_000) },
     });
 
-  it.each(["reset-password:token", "2fa-challenge", "trust-device-device"])(
-    "inserts %s only within the active owner credential transaction",
+  it("serializes reset-password:* inserts under cli-credentials then set-password-link", async () => {
+    await insert("reset-password:token", user.id);
+    expect(db.$executeRaw.mock.calls.map((args) => args[1])).toEqual([
+      `cli-credentials:${user.id}`,
+      `set-password-link:${user.id}`,
+    ]);
+    expect(db.verification.create).toHaveBeenCalledOnce();
+    expect(db.$executeRaw.mock.invocationCallOrder[1]).toBeLessThan(
+      db.verification.create.mock.invocationCallOrder[0]!,
+    );
+    expect(db.$transaction).toHaveBeenCalledWith(expect.any(Function), {
+      isolationLevel: "ReadCommitted",
+      timeout: 20_000,
+    });
+  });
+
+  it.each(["", "   "])(
+    "rejects reset-password:* with blank userId %j before taking any lock or writing",
+    async (blankUserId) => {
+      await expect(insert("reset-password:token", blankUserId)).rejects.toMatchObject({
+        status: "UNAUTHORIZED",
+      });
+      expect(db.$transaction).not.toHaveBeenCalled();
+      expect(db.$executeRaw).not.toHaveBeenCalled();
+      expect(db.verification.create).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["2fa-challenge", "trust-device-device"])(
+    "inserts non-reset %s under cli-credentials only (no set-password-link lock)",
     async (identifier) => {
       await insert(identifier, user.id);
       expect(db.$executeRaw.mock.calls.map((args) => args[1])).toEqual([

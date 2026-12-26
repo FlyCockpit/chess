@@ -38,12 +38,44 @@ export function lockSetPasswordLinks(
   return db.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${setPasswordLinkLockKey(userId)}))`;
 }
 
-/** Every reset link of the user, spent or not. Run under {@link lockSetPasswordLinks}. */
+/**
+ * Captures the exact ids of every `reset-password:` verification row for
+ * `userId` committed before this point, serialized under
+ * {@link lockSetPasswordLinks} so any in-flight mint commits before the read
+ * and any later mint waits until after (and is therefore excluded, even in the
+ * exact same millisecond).
+ */
+export async function snapshotResetLinkIds(
+  userId: string,
+  db: Pick<Prisma.TransactionClient, "$executeRaw" | "verification">,
+): Promise<readonly string[]> {
+  await lockSetPasswordLinks(userId, db);
+  const rows = await db.verification.findMany({
+    where: {
+      value: userId,
+      identifier: { startsWith: RESET_PASSWORD_IDENTIFIER_PREFIX },
+    },
+    select: { id: true },
+  });
+  return rows.map((row) => row.id);
+}
+
+/**
+ * Every reset link of the user, spent or not — or, with `ids`, only the exact
+ * pre-existing reset-link rows captured in that snapshot (links minted after
+ * the snapshot was taken under {@link lockSetPasswordLinks} survive, even if
+ * created in the same millisecond). Run under {@link lockSetPasswordLinks}.
+ */
 export function deleteResetLinks(
   userId: string,
   db: Pick<Prisma.TransactionClient, "verification"> = prisma,
+  ids?: readonly string[],
 ) {
   return db.verification.deleteMany({
-    where: { value: userId, identifier: { startsWith: RESET_PASSWORD_IDENTIFIER_PREFIX } },
+    where: {
+      value: userId,
+      identifier: { startsWith: RESET_PASSWORD_IDENTIFIER_PREFIX },
+      ...(ids !== undefined ? { id: { in: [...ids] } } : {}),
+    },
   });
 }

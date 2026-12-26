@@ -768,3 +768,66 @@ it("drains reset email deliveries on post-HTTP shutdown and warns with the in-fl
     warn.mockRestore();
   }
 });
+
+it("starts both auth email drains in parallel on the shared post-HTTP budget", async () => {
+  const drainHook = postHttpDrains[0]?.[0];
+  expect(drainHook).toBeTypeOf("function");
+
+  // Block the verification drain on a deferred promise while the reset drain
+  // settles immediately. Parallel start means the reset drain is invoked (and
+  // may finish) while verification is still stalled, instead of only
+  // beginning after verification has consumed the whole budget.
+  let releaseVerification!: () => void;
+  const verificationBlocked = new Promise<boolean>((resolve) => {
+    releaseVerification = () => resolve(true);
+  });
+  let resetDrainInvoked = false;
+  state.drainVerificationEmailDeliveries.mockImplementationOnce(() => verificationBlocked);
+  state.drainResetEmailDeliveries.mockImplementationOnce(() => {
+    resetDrainInvoked = true;
+    return Promise.resolve(true);
+  });
+
+  let hookSettled = false;
+  const drainHookPromise = drainHook?.(1_500);
+  if (!drainHookPromise) throw new Error("post-HTTP drain hook was not captured");
+  const hook = drainHookPromise.finally(() => {
+    hookSettled = true;
+  });
+
+  expect(state.drainVerificationEmailDeliveries).toHaveBeenCalledWith(1_500);
+  expect(state.drainResetEmailDeliveries).toHaveBeenCalledWith(1_500);
+  expect(resetDrainInvoked).toBe(true);
+  // The hook must stay pending until BOTH drains settle, so shutdown cannot
+  // finish while a stalled dispatcher still holds in-flight mail.
+  await Promise.resolve();
+  expect(hookSettled).toBe(false);
+
+  releaseVerification();
+  await expect(hook).resolves.toBeUndefined();
+  expect(hookSettled).toBe(true);
+});
+
+it("warns independently for each stalled drain without either short-circuiting the other", async () => {
+  const drainHook = postHttpDrains[0]?.[0];
+  expect(drainHook).toBeTypeOf("function");
+
+  state.drainVerificationEmailDeliveries.mockResolvedValueOnce(false);
+  state.pendingVerificationEmailDeliveries.mockReturnValueOnce(1);
+  state.drainResetEmailDeliveries.mockResolvedValueOnce(false);
+  state.pendingResetEmailDeliveries.mockReturnValueOnce(4);
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    await drainHook?.(1_500);
+    expect(warn).toHaveBeenCalledTimes(2);
+    const [verificationMessage, resetMessage] = warn.mock.calls.map((call) => String(call[0]));
+    expect(verificationMessage).toContain("Verification email drain incomplete");
+    expect(verificationMessage).toContain("1500ms");
+    expect(verificationMessage).toContain("1 in flight");
+    expect(resetMessage).toContain("Reset email drain incomplete");
+    expect(resetMessage).toContain("1500ms");
+    expect(resetMessage).toContain("4 in flight");
+  } finally {
+    warn.mockRestore();
+  }
+});

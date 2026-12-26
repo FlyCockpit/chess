@@ -56,7 +56,11 @@ beforeEach(() => {
 
 describe("CLI credential revocation writes", () => {
   it("scopes every delete to the one user", async () => {
-    await revokeCredentialsAfterPasswordChange({ userId: "u1", keepSessionToken: "new-token" });
+    await revokeCredentialsAfterPasswordChange({
+      userId: "u1",
+      revokeOtherSessions: true,
+      keepSessionToken: "new-token",
+    });
     expect(db.apiKey.deleteMany).toHaveBeenCalledWith({ where: { referenceId: "u1" } });
     // Own browser sessions are Better-Auth's to manage; impersonations must also end.
     expect(db.session.deleteMany).toHaveBeenCalledWith({
@@ -282,15 +286,21 @@ describe("revokeCredentialsAfterPasswordReset", () => {
 });
 
 describe("revokeCredentialsAfterPasswordChange", () => {
-  it("revokes CLI credentials and every other session without touching email verification", async () => {
-    await revokeCredentialsAfterPasswordChange({ userId: "u1", keepSessionToken: "new-token" });
-    expect(db.$transaction).toHaveBeenCalledWith([
+  it("revokes CLI credentials and every other session, then cleans up reset links in its own batch", async () => {
+    await revokeCredentialsAfterPasswordChange({
+      userId: "u1",
+      revokeOtherSessions: true,
+      keepSessionToken: "new-token",
+    });
+    expect(db.$transaction).toHaveBeenCalledTimes(2);
+    expect(db.$transaction).toHaveBeenNthCalledWith(1, [
       "advisoryLock",
       "apiKey.deleteMany",
       "session.deleteMany",
       "deviceCode.deleteMany",
       "session.deleteMany",
     ]);
+    expect(db.$transaction).toHaveBeenNthCalledWith(2, ["setupLock", "verification.deleteMany"]);
     // The session the change issued to the device that made it stays.
     expect(db.session.deleteMany).toHaveBeenCalledWith({
       where: { userId: "u1", token: { not: "new-token" } },
@@ -298,20 +308,114 @@ describe("revokeCredentialsAfterPasswordChange", () => {
     expect(db.user.updateMany).not.toHaveBeenCalled();
   });
 
-  it("retries the same way after a committed password change", async () => {
-    const target = { userId: "u1", keepSessionToken: "new-token" };
-    const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
-    db.$transaction.mockRejectedValueOnce(new Error("blip")).mockResolvedValueOnce([]);
-    await revokeCredentialsAfterPasswordChange(target, { sleep: async () => {} });
-    expect(db.$transaction).toHaveBeenCalledTimes(2);
-    expect(errorLog).not.toHaveBeenCalled();
+  it("a change that kept other sessions revokes only the reset links", async () => {
+    await revokeCredentialsAfterPasswordChange({ userId: "u1", revokeOtherSessions: false });
+    expect(db.$transaction).toHaveBeenCalledExactlyOnceWith([
+      "setupLock",
+      "verification.deleteMany",
+    ]);
+    // The user said the old password did not leak: sessions, keys, CLI
+    // logins, runners and matches all stay.
+    expect(db.session.deleteMany).not.toHaveBeenCalled();
+    expect(db.apiKey.deleteMany).not.toHaveBeenCalled();
+    expect(db.deviceCode.deleteMany).not.toHaveBeenCalled();
+    expect(db.runnerMachine.updateMany).not.toHaveBeenCalled();
+    expect(db.chessMatch.updateMany).not.toHaveBeenCalled();
+  });
 
-    db.$transaction.mockReset();
-    db.$transaction.mockRejectedValue(new Error("db down"));
+  it("fences the link deletion to an injected pre-existing resetLinkIds snapshot", async () => {
+    await revokeCredentialsAfterPasswordChange(
+      { userId: "u1", revokeOtherSessions: true, keepSessionToken: "new-token" },
+      { resetLinkIds: ["v1", "v2"], sleep: async () => {} },
+    );
+    expect(db.verification.deleteMany).toHaveBeenCalledWith({
+      where: {
+        value: "u1",
+        identifier: { startsWith: "reset-password:" },
+        id: { in: ["v1", "v2"] },
+      },
+    });
+  });
+
+  it("skips the link-cleanup transaction when the pre-existing resetLinkIds snapshot is empty", async () => {
+    await revokeCredentialsAfterPasswordChange(
+      { userId: "u1", revokeOtherSessions: false },
+      { resetLinkIds: [], sleep: async () => {} },
+    );
+    expect(db.$transaction).not.toHaveBeenCalled();
+    expect(db.verification.deleteMany).not.toHaveBeenCalled();
+
+    // With revokeOtherSessions, the credential batch still runs (and its error
+    // still propagates) while link cleanup is skipped.
+    const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+    const credentialError = new Error("credential db down");
+    db.$transaction.mockRejectedValue(credentialError);
+    try {
+      await expect(
+        revokeCredentialsAfterPasswordChange(
+          { userId: "u1", revokeOtherSessions: true, keepSessionToken: "new-token" },
+          { resetLinkIds: [], sleep: async () => {} },
+        ),
+      ).rejects.toBe(credentialError);
+      expect(db.$transaction).toHaveBeenCalledTimes(REVOCATION_ATTEMPTS);
+      expect(db.verification.deleteMany).not.toHaveBeenCalled();
+    } finally {
+      errorLog.mockRestore();
+    }
+  });
+
+  it("retries the credential batch, then runs the link cleanup once it succeeds", async () => {
+    const target = { userId: "u1", revokeOtherSessions: true, keepSessionToken: "new-token" };
+    const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+    db.$transaction.mockRejectedValueOnce(new Error("blip"));
+    await revokeCredentialsAfterPasswordChange(target, { sleep: async () => {} });
+    expect(db.$transaction).toHaveBeenCalledTimes(3); // 2 credential attempts + cleanup
+    expect(errorLog).not.toHaveBeenCalled();
+    errorLog.mockRestore();
+  });
+
+  it("keeps the cleanup budget independent and rethrows the credential failure preferentially", async () => {
+    const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+    const credentialError = new Error("credential db down");
+    const cleanupError = new Error("cleanup db down");
+    let cleanupAttempts = 0;
+    db.$transaction.mockImplementation(async (writes: string[]) => {
+      if (writes[0] === "setupLock") {
+        cleanupAttempts += 1;
+        throw cleanupError;
+      }
+      throw credentialError;
+    });
     await expect(
-      revokeCredentialsAfterPasswordChange(target, { sleep: async () => {} }),
-    ).rejects.toThrow("db down");
+      revokeCredentialsAfterPasswordChange(
+        { userId: "u1", revokeOtherSessions: true, keepSessionToken: "new-token" },
+        { sleep: async () => {} },
+      ),
+    ).rejects.toBe(credentialError);
+    expect(cleanupAttempts).toBe(REVOCATION_ATTEMPTS);
+    expect(db.$transaction).toHaveBeenCalledTimes(REVOCATION_ATTEMPTS * 2);
+    expect(errorLog).toHaveBeenCalledTimes(2);
     expect(errorLog.mock.calls[0]?.[0]).toMatch(/password-change credential revocation failed/);
+    expect(errorLog.mock.calls[1]?.[0]).toMatch(/password-change link cleanup/);
+    errorLog.mockRestore();
+  });
+
+  it("throws the cleanup error when only it failed (no credential batch to prefer)", async () => {
+    const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+    const cleanupError = new Error("cleanup db down");
+    db.$transaction.mockImplementation(async (writes: string[]) => {
+      if (writes[0] === "setupLock") throw cleanupError;
+      return [];
+    });
+    await expect(
+      revokeCredentialsAfterPasswordChange(
+        { userId: "u1", revokeOtherSessions: false },
+        { sleep: async () => {} },
+      ),
+    ).rejects.toBe(cleanupError);
+    expect(db.$transaction).toHaveBeenCalledTimes(REVOCATION_ATTEMPTS);
+    expect(errorLog).toHaveBeenCalledTimes(1);
+    expect(errorLog.mock.calls[0]?.[0]).toMatch(/password-change link cleanup/);
     errorLog.mockRestore();
   });
 });
@@ -326,28 +430,30 @@ describe("passwordChangeRevocationTarget", () => {
         body: { revokeOtherSessions: true },
         returned: success,
       }),
-    ).toEqual({ userId: "u1", keepSessionToken: "t" });
-    // No new session token: nothing to keep, so nothing is revoked.
+    ).toEqual({ userId: "u1", revokeOtherSessions: true, keepSessionToken: "t" });
+  });
+
+  it("targets a change without a returned session token, revoking links but no session rows", () => {
     expect(
       passwordChangeRevocationTarget({
         path: "/change-password",
         body: { revokeOtherSessions: true },
         returned: { token: null, user: { id: "u1" } },
       }),
-    ).toBeNull();
+    ).toEqual({ userId: "u1", revokeOtherSessions: true });
   });
 
-  it("ignores a change that kept other sessions", () => {
+  it("targets a change that kept other sessions (link cleanup only)", () => {
     expect(
       passwordChangeRevocationTarget({
         path: "/change-password",
         body: { revokeOtherSessions: false },
         returned: success,
       }),
-    ).toBeNull();
+    ).toEqual({ userId: "u1", revokeOtherSessions: false });
     expect(
       passwordChangeRevocationTarget({ path: "/change-password", body: {}, returned: success }),
-    ).toBeNull();
+    ).toEqual({ userId: "u1", revokeOtherSessions: false });
   });
 
   it("ignores a rejected change (the result is an error, not a user)", () => {
@@ -407,6 +513,7 @@ describe("impersonator credential revocation", () => {
       } else {
         await revokeCredentialsAfterPasswordChange({
           userId: "admin",
+          revokeOtherSessions: true,
           keepSessionToken: "new-token",
         });
       }
@@ -599,6 +706,7 @@ describe("runner machine recovery policy", () => {
   it("ordinary signed-in change retains runners while companion credentials are revoked", async () => {
     await revokeCredentialsAfterPasswordChange({
       userId: "owner",
+      revokeOtherSessions: true,
       keepSessionToken: "new-session",
     });
     expect(db.runnerMachine.updateMany).not.toHaveBeenCalled();

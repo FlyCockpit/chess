@@ -81,6 +81,8 @@ export function createCredentialSetupAdapter(database = prisma) {
         const { identifier, value } = data;
         if (typeof identifier !== "string" || typeof value !== "string")
           throw new Error("Authentication verification requires an identifier and value");
+        const isResetPassword = identifier.startsWith(RESET_PASSWORD_IDENTIFIER_PREFIX);
+        if (isResetPassword && value.trim().length === 0) throw new APIError("UNAUTHORIZED");
         const insert = async (client: Prisma.TransactionClient, writer: Adapter) => {
           // Resolve children through their live challenge/session anchor. Resolve
           // again after acquiring the owner's lock: an early lookup is no proof
@@ -157,8 +159,13 @@ export function createCredentialSetupAdapter(database = prisma) {
           } else {
             await lockCliCredentials(owner, client);
           }
+          // Serialize reset-password link minting with password-change/reset
+          // link cleanup (which always takes set-password-link, even when
+          // revokeOtherSessions is false and cli-credentials is not taken).
+          // Taken after cli-credentials to preserve password -> cli -> setup.
+          if (isResetPassword) await lockSetPasswordLinks(owner, client);
           if (!(await ownerActiveInTransaction(client, owner))) {
-            if (identifier.startsWith(RESET_PASSWORD_IDENTIFIER_PREFIX))
+            if (isResetPassword)
               throw new APIError("UNAUTHORIZED", {
                 code: RESET_ACCOUNT_UNAVAILABLE_CODE,
                 message: "Authentication request unavailable",

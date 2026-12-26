@@ -35,7 +35,11 @@ vi.mock("better-auth/api", async (importOriginal) => ({
 }));
 const revokeCredentialsAfterPasswordReset = vi.fn(async (_userId: string) => {});
 const revokeCredentialsAfterPasswordChange = vi.fn(
-  async (_target: { userId: string; keepSessionToken: string }) => {},
+  async (_target: {
+    userId: string;
+    revokeOtherSessions: boolean;
+    keepSessionToken?: string;
+  }) => {},
 );
 const quarantineUntrustedPasswordWrite = vi.fn(async (_userId: string, _opts?: unknown) => {});
 vi.mock("./credential-revocation.js", async (importOriginal) => ({
@@ -99,6 +103,8 @@ const prismaStub = vi.hoisted(() => {
     },
     verification: {
       findFirst: findVerification,
+      findMany: async ({ where }: { where: Record<string, unknown> }) =>
+        table("verification").filter((row) => matches(row, where)),
       create: async ({ data }: { data: Record<string, unknown> }) => {
         const id = `v-${table("verification").length + 1}-${Date.now()}`;
         const at = new Date();
@@ -1151,17 +1157,80 @@ describe("Better-Auth config", () => {
     await expect(afterCreate({ id: "u-admin-2", role: "admin" })).resolves.toBeUndefined();
   });
 
-  it("revokes CLI credentials after a password change that signed out other devices", async () => {
+  it("revokes CLI credentials and reset links after a change that signed out other devices, fenced by the pre-lock snapshot", async () => {
+    const changeReq = (revokeOtherSessions: boolean) =>
+      new Request("https://app.example.test/api/auth/change-password", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ revokeOtherSessions }),
+      });
+    prismaStub.memory.db = {
+      session: [{ id: "s1", userId: "u1", expiresAt: new Date(Date.now() + 60_000) }],
+      verification: [
+        { id: "v-old-1", value: "u1", identifier: "reset-password:tok1" },
+        { id: "v-old-2", value: "u1", identifier: "reset-password:tok2" },
+        { id: "v-other-user", value: "u2", identifier: "reset-password:other" },
+        { id: "v-non-reset", value: "u1", identifier: "2fa-challenge" },
+      ],
+    };
+    try {
+      // Production path: the after-hook runs inside withPasswordWriteLock and
+      // forwards the exact pre-acquisition reset-link id snapshot.
+      revokeCredentialsAfterPasswordChange.mockClear();
+      await withPasswordWriteLock(
+        "/change-password",
+        changeReq(true),
+        async () => {
+          await options.hooks?.after?.({
+            path: "/change-password",
+            body: { revokeOtherSessions: true },
+            context: { returned: { token: "t", user: { id: "u1" } } },
+          });
+          return new Response(null, { status: 200 });
+        },
+        { getSession: async () => ({ user: { id: "u1" }, session: { id: "s1" } }) },
+      );
+      expect(revokeCredentialsAfterPasswordChange).toHaveBeenCalledWith(
+        { userId: "u1", revokeOtherSessions: true, keepSessionToken: "t" },
+        { resetLinkIds: ["v-old-1", "v-old-2"] },
+      );
+
+      // A change that kept other sessions still cleans up its pre-existing
+      // reset links with the same snapshot — the password those links were
+      // minted against is gone either way — but with no session token to keep.
+      revokeCredentialsAfterPasswordChange.mockClear();
+      await withPasswordWriteLock(
+        "/change-password",
+        changeReq(false),
+        async () => {
+          await options.hooks?.after?.({
+            path: "/change-password",
+            body: { revokeOtherSessions: false },
+            context: { returned: { token: "t", user: { id: "u1" } } },
+          });
+          return new Response(null, { status: 200 });
+        },
+        { getSession: async () => ({ user: { id: "u1" }, session: { id: "s1" } }) },
+      );
+      expect(revokeCredentialsAfterPasswordChange).toHaveBeenCalledWith(
+        { userId: "u1", revokeOtherSessions: false },
+        { resetLinkIds: ["v-old-1", "v-old-2"] },
+      );
+    } finally {
+      prismaStub.memory.db = null;
+    }
+
+    // Outside the lock wrapper, no pre-lock snapshot is available.
     revokeCredentialsAfterPasswordChange.mockClear();
     await options.hooks?.after?.({
       path: "/change-password",
-      body: { revokeOtherSessions: true },
+      body: { revokeOtherSessions: false },
       context: { returned: { token: "t", user: { id: "u1" } } },
     });
-    expect(revokeCredentialsAfterPasswordChange).toHaveBeenCalledWith({
-      userId: "u1",
-      keepSessionToken: "t",
-    });
+    expect(revokeCredentialsAfterPasswordChange).toHaveBeenCalledWith(
+      { userId: "u1", revokeOtherSessions: false },
+      { resetLinkIds: undefined },
+    );
 
     revokeCredentialsAfterPasswordChange.mockClear();
     await options.hooks?.after?.({
