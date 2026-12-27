@@ -1,7 +1,14 @@
 import enAuth from "@cockpit-chess/locales/src/en-US/auth.json";
 import enCommon from "@cockpit-chess/locales/src/en-US/common.json";
 import { createInstance } from "i18next";
-import { act, type ComponentProps, startTransition, useRef } from "react";
+import {
+  act,
+  type ComponentProps,
+  startTransition,
+  useCallback,
+  useLayoutEffect,
+  useRef,
+} from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { I18nextProvider } from "react-i18next";
@@ -286,9 +293,15 @@ function LoginHost({
   const pageMounted = useIsMountedRef();
   const localAttempt = useRef(twoFactor.attempt);
   const activeAttempt = attemptRef ?? localAttempt;
-  const isAttemptActive = (attempt: number) =>
-    pageMounted.current && activeAttempt.current === attempt;
-  onIsAttemptActive?.(isAttemptActive);
+  const isAttemptActive = useCallback(
+    (attempt: number) => pageMounted.current && activeAttempt.current === attempt,
+    // pageMounted/activeAttempt are refs (and attemptRef is by contract a
+    // stable object), so this stays referentially stable across re-renders.
+    [activeAttempt, pageMounted],
+  );
+  useLayoutEffect(() => {
+    onIsAttemptActive?.(isAttemptActive);
+  }, [isAttemptActive, onIsAttemptActive]);
   if (!gateOpen) return <div>loading</div>;
   return (
     <TwoFactorChallenge
