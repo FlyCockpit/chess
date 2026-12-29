@@ -77,8 +77,7 @@ export type IllegalMark =
     };
 
 type Labels =
-  | TFunction<"chess">
-  | ((key: string, params?: Record<string, string | number>) => string);
+  TFunction<"chess"> | ((key: string, params?: Record<string, string | number>) => string);
 
 const UCI = /^([a-h][1-8])([a-h][1-8])([qrbn])?$/;
 

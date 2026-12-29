@@ -5,12 +5,7 @@ import { Home, KeyRound, Settings, Shield, SquareTerminal } from "lucide-react";
 type NavAudience = "public" | "authenticated" | "admin";
 type NavPlacement = "desktop" | "mobile" | "userMenu";
 export type AppNavPath =
-  | "/"
-  | "/settings"
-  | "/admin"
-  | "/settings/security"
-  | "/settings/cli"
-  | "/settings/openrouter";
+  "/" | "/settings" | "/admin" | "/settings/security" | "/settings/cli" | "/settings/openrouter";
 export type LangNavRoute =
   | "/$lang"
   | "/$lang/settings"

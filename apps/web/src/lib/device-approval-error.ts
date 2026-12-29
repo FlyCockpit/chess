@@ -1,11 +1,6 @@
 /** Page copy for a failed device-flow check or decision (routes/$lang/_app/_auth/device.tsx). */
 export type DeviceErrorKind =
-  | "invalid"
-  | "expired"
-  | "alreadyProcessed"
-  | "impersonating"
-  | "sessionEnded"
-  | "failed";
+  "invalid" | "expired" | "alreadyProcessed" | "impersonating" | "sessionEnded" | "failed";
 
 /** The server's named 401 for an impersonated approver (device-redemption-lock.ts). */
 export const IMPERSONATED_SESSION = "IMPERSONATED_SESSION";

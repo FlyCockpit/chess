@@ -329,12 +329,7 @@ export interface AgentLoopOptions {
  * - `vetoed` — `onBeforeDispatch` stopped the loop (budget, run no longer active).
  */
 export type AgentStopReason =
-  | "completed"
-  | "max-iterations"
-  | "output-truncated"
-  | "timeout"
-  | "aborted"
-  | "vetoed";
+  "completed" | "max-iterations" | "output-truncated" | "timeout" | "aborted" | "vetoed";
 
 export interface AgentLoopResult {
   messages: AgentMessage[];

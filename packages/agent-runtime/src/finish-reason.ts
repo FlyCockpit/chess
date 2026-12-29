@@ -14,12 +14,7 @@
 
 /** The only finish-reason values the loop reasons about. Exhaustive by construction. */
 export type NormalizedFinishReason =
-  | "tool-calls"
-  | "stop"
-  | "length"
-  | "content-filter"
-  | "error"
-  | "unknown";
+  "tool-calls" | "stop" | "length" | "content-filter" | "error" | "unknown";
 
 /** Lowercase and strip separators so `MAX_TOKENS`, `max-tokens`, `maxTokens` all collapse. */
 const canonical = (raw: string): string => raw.toLowerCase().replace(/[^a-z0-9]/g, "");
