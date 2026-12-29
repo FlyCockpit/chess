@@ -48,14 +48,7 @@ const STATE_KEY = "cockpit-chess:openrouter-oauth:";
 
 /** Why a connect attempt failed, as the settings page's `?error=` (it says what to do). */
 export type OpenRouterConnectError =
-  | "denied"
-  | "expired"
-  | "used"
-  | "mismatch"
-  | "exchange"
-  | "verify"
-  | "unavailable"
-  | "disabled";
+  "denied" | "expired" | "used" | "mismatch" | "exchange" | "verify" | "unavailable" | "disabled";
 
 interface OpenRouterStateStore {
   set(key: string, value: string, mode: "EX", seconds: number): Promise<unknown>;

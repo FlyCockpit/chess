@@ -21,12 +21,7 @@ import { DEFAULT_TOAST_LABELS, type ToastLabels, useUiLabels } from "./ui-labels
 // arrival causes no layout shift.
 
 type ToastPosition =
-  | "top-left"
-  | "top-center"
-  | "top-right"
-  | "bottom-left"
-  | "bottom-center"
-  | "bottom-right";
+  "top-left" | "top-center" | "top-right" | "bottom-left" | "bottom-center" | "bottom-right";
 
 export interface ToasterProps {
   position?: ToastPosition;

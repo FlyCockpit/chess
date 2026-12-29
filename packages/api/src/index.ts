@@ -15,12 +15,7 @@ export {
 const o = os.$context<Context>();
 
 export type AdminAuthorityFailure =
-  | "unauthenticated"
-  | "banned"
-  | "api-key"
-  | "unverified"
-  | "not-admin"
-  | "two-factor";
+  "unauthenticated" | "banned" | "api-key" | "unverified" | "not-admin" | "two-factor";
 
 /**
  * The admin authority rule, defined once: a signed-in user who is not banned,

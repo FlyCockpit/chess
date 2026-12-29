@@ -1128,13 +1128,7 @@ const CELL_VOCABULARY = [...GRANT_CELLS, ...DENY_CELLS].map((word) => `\`${word}
 
 /** Column kinds, matched by header NAME — never by position. */
 type ColumnKind =
-  | "feature"
-  | "enforcing"
-  | "status"
-  | "anonymous"
-  | "authenticated"
-  | "admin"
-  | "ignore";
+  "feature" | "enforcing" | "status" | "anonymous" | "authenticated" | "admin" | "ignore";
 
 const ANONYMOUS_HEADERS = new Set([
   "anonymous",

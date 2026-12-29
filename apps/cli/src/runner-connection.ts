@@ -47,11 +47,7 @@ type RunnerMessageHandler = (
   signal: AbortSignal,
 ) => void | Promise<void>;
 export type RunnerConnectionState =
-  | "idle"
-  | "connecting"
-  | "connected"
-  | "disconnected"
-  | "stopped";
+  "idle" | "connecting" | "connected" | "disconnected" | "stopped";
 
 export interface RunnerConnectionOptions {
   /** Exact websocket endpoint, never an HTTP URL to downgrade. */

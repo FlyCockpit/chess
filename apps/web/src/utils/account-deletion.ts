@@ -12,12 +12,7 @@ export function hasRecentDeletionProof(value: Date | string | null | undefined, 
 }
 
 export type AccountDeletionIssue =
-  | "reauth"
-  | "admin"
-  | "unavailable"
-  | "notReady"
-  | "rateLimit"
-  | "unknown";
+  "reauth" | "admin" | "unavailable" | "notReady" | "rateLimit" | "unknown";
 
 /** Only public refusal reasons select copy; never render raw server errors. */
 export function accountDeletionIssue(error: unknown): AccountDeletionIssue {

@@ -26,12 +26,7 @@ export const DEFAULT_EXPIRY: ExpiryChoice = "90-days";
 
 /** Why starting the flow failed, one per message the page shows. */
 export type ConnectFailure =
-  | "signIn"
-  | "forbidden"
-  | "twoFactor"
-  | "rateLimited"
-  | "unavailable"
-  | "failed";
+  "signIn" | "forbidden" | "twoFactor" | "rateLimited" | "unavailable" | "failed";
 
 export class ConnectError extends Error {
   readonly reason: ConnectFailure;
