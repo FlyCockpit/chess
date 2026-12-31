@@ -26,6 +26,7 @@ supportedArchitectures:
 # versions pass the 7-day minimumReleaseAge gate; selectors are scoped tight so
 # unrelated majors are untouched.
 overrides:
+  ws@>=8 <8.23.4: ">=8.23.4 <9" # high-severity DoS advisories of 2026-12-30
   systeminformation@<5.33.16: 5.33.16 # GHSA-3f7j-7jwc-fxfj (command injection)
   hono@<4.12.25: ">=4.12.25" # CVE-2026-54290 (CORS credential origin reflection)
   picomatch@>=4 <4.0.4: ">=4.0.4" # CVE-2026-33671 (ReDoS via extglob)
@@ -42,7 +43,7 @@ overrides:
   # GHSA-52cp-r559-cp3m (prototype pollution) and GHSA-5p4m-2wfm-xmqj
   # (quadratic CPU) in the schema loader. Scoped to the v4 line; v3 and v5 consumers are untouched. Reached via
   # @tanstack/start-plugin-core>xmlbuilder2.
-  js-yaml@>=4 <4.3.2: ">=4.3.2 <5"
+  js-yaml@>=4 <4.3.3: ">=4.3.3 <5" # GHSA-2xrw-5p2q-h55j
   # GHSA-r28c-9q8g-f849 — patched in 8.5.18. Most flagged paths are transitive
   # (vite and vitest) and a catalog bump would not re-resolve
   # them; this override does. The catalog's own ^8.5.16 was separately re-resolved
@@ -156,7 +157,7 @@ catalog:
   "@tanstack/ai-anthropic": 1.1.1
   chess.js: 1.4.0
   pg: ^8.23.1
-  ws: ^8.23.2
+  ws: ^8.23.4
   "@types/ws": ^8.18.2
   "@babel/parser": 8.1.9
   dotenv: ^18.0.10
